@@ -114,6 +114,7 @@ fn stable(v: &serde_json::Value) -> serde_json::Value {
     if let Some(o) = v.as_object_mut() {
         o.remove("id");
         o.remove("created");
+        o.remove("timings");
     }
     v
 }

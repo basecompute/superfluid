@@ -964,6 +964,16 @@ fn streaming_sse_framing() {
         serde_json::from_str(events[events.len() - 2]).unwrap();
     assert!(terminal["choices"][0]["finish_reason"].is_string());
     assert_eq!(terminal["usage"]["completion_tokens"], 40);
+    // The server's own timing rides the terminal chunk, beside its usage and only there.
+    let t = &terminal["timings"];
+    assert!(t["prompt_n"].as_u64().is_some_and(|n| n > 0), "{terminal}");
+    assert!(t["prompt_ms"].as_f64().is_some(), "{terminal}");
+    if let Some(n) = t["predicted_n"].as_u64() {
+        assert!(n <= 40 && t["predicted_ms"].as_f64().unwrap() >= n as f64, "{terminal}");
+    }
+    assert!(events[..events.len() - 2]
+        .iter()
+        .all(|e| serde_json::from_str::<serde_json::Value>(e).unwrap().get("timings").is_none()));
     for e in &events[..events.len() - 1] {
         let v: serde_json::Value = serde_json::from_str(e).unwrap();
         assert_eq!(v["object"], "chat.completion.chunk");
