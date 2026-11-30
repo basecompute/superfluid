@@ -735,6 +735,7 @@ impl TextCodec for TemplateCodec {
             ToolWire::Delimited(d) => ToolFragmentMode::Delimited(d.clone()),
             ToolWire::Envelope(e) => match e {
                 crate::codec::ToolEnvelope::Json => ToolFragmentMode::Json,
+                crate::codec::ToolEnvelope::Gemma => ToolFragmentMode::Gemma,
                 _ => ToolFragmentMode::None,
             },
             ToolWire::Raw => ToolFragmentMode::Json,

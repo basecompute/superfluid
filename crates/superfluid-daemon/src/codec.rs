@@ -304,6 +304,7 @@ pub trait TextCodec: Send {
     fn tool_fragment_mode(&self) -> crate::tool_fragment::ToolFragmentMode {
         match self.tool_envelope() {
             ToolEnvelope::Json => crate::tool_fragment::ToolFragmentMode::Json,
+            ToolEnvelope::Gemma => crate::tool_fragment::ToolFragmentMode::Gemma,
             _ => crate::tool_fragment::ToolFragmentMode::None,
         }
     }
@@ -318,6 +319,18 @@ pub trait TextCodec: Send {
 
     fn marker_literal(&self, token: u32) -> String {
         self.decode(&[token])
+    }
+
+    /// `token`'s bytes inside a tool call. Gemma 4 quotes a string argument with `<|"|>`, a
+    /// special token the engine decodes to nothing; inside a call it is the wire's quote, so it
+    /// keeps its literal text. Without it the parser cannot tell where a string ends: a file's
+    /// `, however:` reads as a new argument and a `}` as the end of the call.
+    fn tool_token_bytes(&self, token: u32) -> Vec<u8> {
+        let bytes = self.token_bytes(token);
+        if bytes.is_empty() && self.tool_envelope() == ToolEnvelope::Gemma && self.marker_literal(token) == GEMMA_QUOTE_STR {
+            return GEMMA_QUOTE_STR.as_bytes().to_vec();
+        }
+        bytes
     }
 
     fn structural_tag(&self, tool_jsons: &[String], at_least_one: bool) -> Option<String> {
@@ -529,6 +542,8 @@ pub fn parse_json_tool_call(raw: &str) -> Option<(String, String)> {
     None
 }
 const GEMMA_QUOTE: [char; 5] = ['<', '|', '"', '|', '>'];
+/// Gemma 4's string quote, a special token of its own.
+pub const GEMMA_QUOTE_STR: &str = "<|\"|>";
 
 fn gemma_at(cs: &[char], p: usize, pat: &[char]) -> bool {
     p + pat.len() <= cs.len() && cs[p..p + pat.len()] == *pat
@@ -566,7 +581,7 @@ fn gemma_parse_string(cs: &[char], p: &mut usize) -> String {
 
 const GEMMA_MAX_DEPTH: usize = 128;
 
-fn gemma_parse_value(cs: &[char], p: &mut usize, in_array: bool) -> serde_json::Value {
+pub(crate) fn gemma_parse_value(cs: &[char], p: &mut usize, in_array: bool) -> serde_json::Value {
     gemma_parse_value_at(cs, p, in_array, 0)
 }
 
@@ -3165,6 +3180,40 @@ mod glm_call_tests {
         assert_eq!(el[2]["elements"][1]["content"]["json_schema"]["$defs"]["P"]["type"], "object");
         assert_eq!(el[3]["elements"][0]["value"], "<arg_key>why</arg_key>");
         assert_eq!(el[3]["elements"][1]["content"]["type"], "any_text");
+    }
+
+    #[test]
+    fn gemma_quote_token_keeps_its_text_inside_a_tool_call() {
+        // Token 7 stands for `<|"|>`: no bytes of its own, like every `<|...|>` the engine decodes.
+        struct T(ToolEnvelope);
+        impl TextCodec for T {
+            fn encode(&self, text: &str) -> Vec<u32> {
+                MockCodec.encode(text)
+            }
+            fn token_bytes(&self, token: u32) -> Vec<u8> {
+                if token == 7 { Vec::new() } else { MockCodec.token_bytes(token) }
+            }
+            fn marker_literal(&self, token: u32) -> String {
+                if token == 7 { GEMMA_QUOTE_STR.to_string() } else { self.decode(&[token]) }
+            }
+            fn tool_envelope(&self) -> ToolEnvelope {
+                self.0
+            }
+        }
+        let gemma = T(ToolEnvelope::Gemma);
+        assert_eq!(gemma.tool_token_bytes(7), GEMMA_QUOTE_STR.as_bytes());
+        assert!(gemma.token_bytes(7).is_empty(), "outside a call it stays silent");
+        let a = MOCK_BASE + b'a' as u32;
+        assert_eq!(gemma.tool_token_bytes(a), b"a");
+        assert!(T(ToolEnvelope::Json).tool_token_bytes(7).is_empty(), "other wires are left as they were");
+
+        // With the quotes kept, a string that holds `, key:` and `}` parses whole.
+        let content = "Tea, however: it is old.\nfn main() } {";
+        let raw = format!("call:write_file{{path:{q}t.md{q},content:{q}{content}{q}}}", q = GEMMA_QUOTE_STR);
+        let (_, args) = parse_gemma_tool_call(&raw).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&args).unwrap();
+        assert_eq!(v["content"], content);
+        assert_eq!(v.as_object().unwrap().len(), 2);
     }
 
     #[test]
