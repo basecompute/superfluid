@@ -1278,10 +1278,27 @@ fn prefill_rate(prompt: u64, cached: u64, ttft: Option<std::time::Duration>) -> 
         .unwrap_or_else(|| "-".into())
 }
 
+/// The decode worth a rate: some tokens, over at least a millisecond each (a span shorter than
+/// that is a tick's batch handed over at once, not a decode).
+fn timed_decode(tokens: u64, span: Option<std::time::Duration>) -> Option<(u64, std::time::Duration)> {
+    span.filter(|d| tokens > 0 && d.as_millis() as u64 >= tokens).map(|d| (tokens, d))
+}
+
 fn decode_rate(tokens: u64, span: Option<std::time::Duration>) -> String {
-    span.filter(|d| tokens > 0 && d.as_millis() as u64 >= tokens)
-        .map(|d| format!("{:.1}", tokens as f64 / d.as_secs_f64()))
+    timed_decode(tokens, span)
+        .map(|(n, d)| format!("{:.1}", n as f64 / d.as_secs_f64()))
         .unwrap_or_else(|| "-".into())
+}
+
+/// The figures of the access-log line, for the reply's own usage.
+fn timings_of(prompt: u64, cached: u64, ttft: Option<std::time::Duration>, decode: &DecodeSpan) -> crate::generation_output::Timings {
+    let (tokens, span) = decode.measured();
+    let ms = |d: std::time::Duration| d.as_secs_f64() * 1000.0;
+    crate::generation_output::Timings {
+        prompt_n: prompt - cached.min(prompt),
+        prompt_ms: ttft.map(ms).unwrap_or(0.0),
+        predicted: timed_decode(tokens, span).map(|(n, d)| (n, ms(d))),
+    }
 }
 
 pub(crate) fn access_log(
@@ -1292,17 +1309,18 @@ pub(crate) fn access_log(
     completion: u64,
     timing: GenTiming,
     finish: &str,
-) {
+) -> crate::generation_output::Timings {
     let GenTiming { t0, first, decode } = timing;
     let total_ms = t0.elapsed().as_millis();
     let ttft = first.map(|f| f.saturating_duration_since(t0));
     let (decode_tokens, decode_span) = decode.measured();
     let prefill = prefill_rate(prompt, cached, ttft);
-    let decode = decode_rate(decode_tokens, decode_span);
+    let rate = decode_rate(decode_tokens, decode_span);
     tracing::info!(
-        "<-- 200 {route} model={model} prompt={prompt} cached={cached} completion={completion} ttft={}ms prefill={prefill} tok/s decode={decode} tok/s total={total_ms}ms finish={finish}",
+        "<-- 200 {route} model={model} prompt={prompt} cached={cached} completion={completion} ttft={}ms prefill={prefill} tok/s decode={rate} tok/s total={total_ms}ms finish={finish}",
         ttft.map(|d| d.as_millis()).unwrap_or(0),
     );
+    timings_of(prompt, cached, ttft, &decode)
 }
 
 pub(crate) fn extras_of(
@@ -2174,6 +2192,28 @@ mod access_log_rate_tests {
     }
 
     #[test]
+    fn a_reply_carries_the_timings_its_log_line_shows() {
+        let mut d = DecodeSpan::default();
+        d.add_measured((50, 0.8));
+        let t = timings_of(100, 40, Some(Duration::from_millis(200)), &d);
+        assert_eq!(t.prompt_n, 60, "cached tokens were not prefilled");
+        assert_eq!(t.prompt_ms, 200.0);
+        let (n, ms) = t.predicted.expect("a timed decode");
+        assert_eq!(n, 50);
+        assert!((ms - 800.0).abs() < 1e-6);
+        assert_eq!(decode_rate(50, Some(Duration::from_millis(800))), "62.5", "the log line's rate");
+
+        // What the log shows as "-" the reply leaves out: no decode, or one too fast to be one.
+        let mut first_tick = DecodeSpan::default();
+        first_tick.add_measured((0, 0.0));
+        assert_eq!(timings_of(10, 0, None, &first_tick).predicted, None);
+        let mut burst = DecodeSpan::default();
+        burst.add_measured((400, 0.01));
+        assert_eq!(timings_of(10, 0, None, &burst).predicted, None);
+        assert_eq!(timings_of(10, 0, None, &burst).prompt_ms, 0.0, "no first token, no prompt time");
+    }
+
+    #[test]
     fn prefill_needs_a_ttft() {
         assert_eq!(prefill_rate(1024, 0, None), "-");
         assert_eq!(prefill_rate(1024, 0, Some(Duration::ZERO)), "-");
@@ -2474,7 +2514,7 @@ pub(crate) async fn completions(
     let echo_offset = if req.echo { req.prompt.len() } else { 0 };
 
     if req.stream {
-        let body = completion_stream(daemon, req, max_tokens, params, extras, qos, hold).await?;
+        let body = completion_stream(daemon, model_name.clone(), req, max_tokens, params, extras, qos, hold).await?;
         return Ok(Generation {
             kind: Kind::Completion,
             id,
@@ -2526,7 +2566,7 @@ pub(crate) async fn completions(
         decode.finish();
         decode.add_measured(out.decode);
         let c = collect(&out.events);
-        let usage = usage(&daemon, session, out.tokens_generated, out.warm_prefix);
+        let mut usage = usage(&daemon, session, out.tokens_generated, out.warm_prefix);
         let mut generated = String::new();
         generated.push_str(&c.content);
         generated.push_str(&c.reasoning);
@@ -2537,7 +2577,7 @@ pub(crate) async fn completions(
         } else {
             finish_reason(out.finish, out.tokens_generated, max_tokens, false)
         };
-        access_log(
+        usage.timings = Some(access_log(
             "POST /v1/completions",
             &model_log,
             usage.prompt.unwrap_or(0),
@@ -2549,7 +2589,7 @@ pub(crate) async fn completions(
                 decode,
             },
             finish,
-        );
+        ));
         let mut text = String::new();
         if req.echo {
             text.push_str(&req.prompt);
@@ -2575,6 +2615,7 @@ pub(crate) async fn completions(
 #[allow(clippy::too_many_arguments)]
 async fn completion_stream(
     daemon: Arc<Daemon>,
+    model_log: String,
     req: CompletionRequest,
     max_tokens: u32,
     params: GenParams,
@@ -2583,6 +2624,7 @@ async fn completion_stream(
     hold: Option<crate::keypolicy::ClientKey>,
 ) -> Result<Body, RunError> {
     let want_logprobs = req.logprobs.is_some();
+    let t0 = std::time::Instant::now();
     let admitted_daemon = Arc::clone(&daemon);
     let (req, session) = blocking(qos, hold.clone(), move || {
         let session = admitted_daemon.create(None, params)?;
@@ -2609,6 +2651,9 @@ async fn completion_stream(
         // prefix of the committed text and is flushed whole before the generation ends, so the
         // commits then carry nothing to send. Logprobs pair with the committed spans.
         let delta_mode = !want_logprobs;
+        // Stamped as tokens land, for the time to the first one; the decode is the scheduler's.
+        let decode = std::cell::RefCell::new(DecodeSpan::default());
+        let committed = std::cell::Cell::new(0u64);
         let cancels = daemon.cancel_registry();
         let dead = std::cell::Cell::new(false);
         // Stop strings: text goes out up to the first one (generation then stops), holding back
@@ -2658,7 +2703,10 @@ async fn completion_stream(
                 offset = req.prompt.len();
                 send(Frame::text(&req.prompt, None, None))?;
             }
-            let mut on_delta = |ch: u32, text: &str, _produced: u32, _closes: bool| {
+            let mut on_delta = |ch: u32, text: &str, produced: u32, _closes: bool| {
+                if !text.is_empty() {
+                    decode.borrow_mut().stamp(produced as u64);
+                }
                 if text.is_empty() || ch == channel::TOOL_CALL || dead.get() {
                     return;
                 }
@@ -2678,6 +2726,10 @@ async fn completion_stream(
                     ..
                 } = &ev.body
                 {
+                    if !span.is_empty() {
+                        committed.set(committed.get() + span.len() as u64);
+                        decode.borrow_mut().stamp(committed.get());
+                    }
                     let these: Vec<crate::scheduler::TokenLogprob> = if want_logprobs {
                         let mut q = lp_q.borrow_mut();
                         (0..span.len()).filter_map(|_| q.pop_front()).collect()
@@ -2708,6 +2760,10 @@ async fn completion_stream(
             if dead.get() {
                 return Err(DaemonError::Protocol("generation consumer gone"));
             }
+            let mut decode = *decode.borrow();
+            let first_tok = decode.first_token();
+            decode.finish();
+            decode.add_measured(out.decode);
             let st = stop_text.borrow();
             let stopped = st.stopped;
             // A held-back tail no stop string completed.
@@ -2721,12 +2777,21 @@ async fn completion_stream(
                 finish_reason(out.finish, out.tokens_generated, max_tokens, false)
             };
             let mut terminal = Frame::text("", None, Some(fin));
-            terminal.usage = Some(usage(
-                &daemon,
-                session,
-                out.tokens_generated,
+            let mut u = usage(&daemon, session, out.tokens_generated, out.warm_prefix);
+            u.timings = Some(access_log(
+                "POST /v1/completions (stream)",
+                &model_log,
+                u.prompt.unwrap_or(0),
                 out.warm_prefix,
+                out.tokens_generated as u64,
+                GenTiming {
+                    t0,
+                    first: first_tok,
+                    decode,
+                },
+                fin,
             ));
+            terminal.usage = Some(u);
             send(terminal)
         };
         run()
@@ -2887,7 +2952,7 @@ pub(crate) async fn chat(
             });
             last_finish = finish;
         }
-        access_log(
+        let timings = access_log(
             route,
             &model_log,
             prompt_tokens,
@@ -2900,17 +2965,15 @@ pub(crate) async fn chat(
             },
             last_finish,
         );
-        Ok::<_, DaemonError>((choices, prompt_tokens, completion_tokens, warm, spec, last_session))
+        Ok::<_, DaemonError>((choices, prompt_tokens, completion_tokens, warm, spec, last_session, timings))
     })
     .await;
-    let (choices, prompt_tokens, completion_tokens, warm, spec, session) = out?;
+    let (choices, prompt_tokens, completion_tokens, warm, spec, session, timings) = out?;
     let frame = Frame {
         choices,
-        usage: Some(Usage::complete(
-            prompt_tokens,
-            completion_tokens,
-            Some(warm.min(prompt_tokens)),
-        )),
+        usage: Some(
+            Usage::complete(prompt_tokens, completion_tokens, Some(warm.min(prompt_tokens))).with_timings(timings),
+        ),
         spec: (spec.0 > 0).then_some(spec),
         session,
         ..Frame::default()
@@ -3396,7 +3459,7 @@ async fn chat_stream(
                 out.tokens_generated,
                 out.warm_prefix,
             ));
-            access_log(
+            let timings = access_log(
                 &format!("{} (stream)", req.route()),
                 &model_name,
                 terminal.usage.as_ref().and_then(|u| u.prompt).unwrap_or(0),
@@ -3409,6 +3472,9 @@ async fn chat_stream(
                 },
                 fin,
             );
+            if let Some(u) = terminal.usage.as_mut() {
+                u.timings = Some(timings);
+            }
             terminal.warm = Some(out.warm_prefix);
             terminal.spec = (out.spec.0 > 0).then_some(out.spec);
             terminal.session = Some(session);
@@ -3535,7 +3601,7 @@ pub(crate) async fn fim_completions(
                     let fin = fin_of(&c);
                     let first = decode.first_token();
                     decode.finish();
-                    access_log(
+                    let timings = access_log(
                         "POST /v1/completions (fim)",
                         &log_model,
                         c.prompt_tokens as u64,
@@ -3546,11 +3612,9 @@ pub(crate) async fn fim_completions(
                     );
                     let mut last = Frame::text("", None, Some(fin));
                     last.fim = Some(ext(&c));
-                    last.usage = Some(Usage::complete(
-                        c.prompt_tokens as u64,
-                        c.tokens.len() as u64,
-                        None,
-                    ));
+                    last.usage = Some(
+                        Usage::complete(c.prompt_tokens as u64, c.tokens.len() as u64, None).with_timings(timings),
+                    );
                     let _ = tx.blocking_send(Ok(last));
                 }
                 Err(e) => {
@@ -3581,7 +3645,7 @@ pub(crate) async fn fim_completions(
         })?;
         let first = decode.first_token();
         decode.finish();
-        access_log(
+        let timings = access_log(
             "POST /v1/completions (fim)",
             &log_model,
             c.prompt_tokens as u64,
@@ -3590,16 +3654,12 @@ pub(crate) async fn fim_completions(
             GenTiming { t0, first, decode },
             fin_of(&c),
         );
-        Ok::<_, DaemonError>(c)
+        Ok::<_, DaemonError>((c, timings))
     })
     .await;
-    let c = out.map_err(|e| RunError::Worker(e.to_string()))??;
+    let (c, timings) = out.map_err(|e| RunError::Worker(e.to_string()))??;
     let mut frame = Frame::text(&c.text, None, Some(fin_of(&c)));
-    frame.usage = Some(Usage::complete(
-        c.prompt_tokens as u64,
-        c.tokens.len() as u64,
-        None,
-    ));
+    frame.usage = Some(Usage::complete(c.prompt_tokens as u64, c.tokens.len() as u64, None).with_timings(timings));
     frame.fim = Some(ext(&c));
     Ok(Generation {
         kind: Kind::Completion,

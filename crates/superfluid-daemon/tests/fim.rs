@@ -291,6 +291,7 @@ fn v1_completions_suffix_serves_fim_stream_and_non_stream() {
     assert_eq!(v["usage"]["total_tokens"], prompt + 5);
     assert_eq!(v["superfluid"]["served_by"], "fim-sat");
     assert_eq!(v["superfluid"]["cached"], false);
+    assert!(v["timings"]["prompt_n"].as_u64().is_some_and(|n| n > 0), "{v}");
     assert!(decoded(&sat) >= 5, "the satellite generated it");
     assert!(primary.session_ids().is_empty(), "a FIM request mints no durable session");
 
@@ -306,6 +307,8 @@ fn v1_completions_suffix_serves_fim_stream_and_non_stream() {
     assert!(body.contains("data: [DONE]"), "{body}");
     let last = frames.last().expect("a finish frame");
     assert_eq!(last["choices"][0]["finish_reason"], "length");
+    assert!(last["timings"]["prompt_n"].as_u64().is_some_and(|n| n > 0), "{last}");
+    assert!(frames[..frames.len() - 1].iter().all(|f| f.get("timings").is_none()), "{body}");
     assert_eq!(last["superfluid"]["cached"], false, "a sampled request bypasses the cache");
     assert!(frames.iter().all(|f| f["object"] == "text_completion"));
     let streamed: String = frames.iter().map(|f| f["choices"][0]["text"].as_str().unwrap_or("")).collect();

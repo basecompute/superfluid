@@ -56,6 +56,22 @@ pub(crate) fn usage_json(usage: &Usage) -> Value {
     value
 }
 
+/// llama.cpp's `timings` object, which clients that show a server's speed already read.
+pub(crate) fn timings_json(t: &Timings) -> Value {
+    let per_second = |n: u64, ms: f64| if ms > 0.0 { n as f64 * 1000.0 / ms } else { 0.0 };
+    let mut value = json!({
+        "prompt_n": t.prompt_n,
+        "prompt_ms": t.prompt_ms,
+        "prompt_per_second": per_second(t.prompt_n, t.prompt_ms),
+    });
+    if let Some((n, ms)) = t.predicted {
+        value["predicted_n"] = json!(n);
+        value["predicted_ms"] = json!(ms);
+        value["predicted_per_second"] = json!(per_second(n, ms));
+    }
+    value
+}
+
 pub(crate) fn chat_logprobs(logprobs: &Logprobs) -> Value {
     let token = |text: &str, lp: f32| json!({"token":text,"logprob":lp,"bytes":text.as_bytes()});
     json!({"content":logprobs.tokens.iter().map(|t| {
@@ -130,9 +146,13 @@ pub(crate) fn frame_json(
     if chat {
         value["system_fingerprint"] = json!("superfluid");
     }
-    if chat || !streaming {
-        if let Some(usage) = &frame.usage {
+    if let Some(usage) = &frame.usage {
+        if chat || !streaming {
             value["usage"] = usage_json(usage);
+        }
+        // A streamed text completion's chunks carry no usage, but its last one has the timings.
+        if let Some(t) = &usage.timings {
+            value["timings"] = timings_json(t);
         }
     }
     let mut extra = json!({});
@@ -272,6 +292,18 @@ mod tests {
             json!({"tokens":["é","x"],"token_logprobs":[-0.5,-1.0],"top_logprobs":[null,{"y":-2.0}],"text_offset":[3,5]})
         );
         assert_eq!(chat_logprobs(&lp)["content"][0]["bytes"], json!([195, 169]));
+    }
+
+    #[test]
+    fn usage_timings_go_out_in_llama_cpp_shape() {
+        let t = Timings { prompt_n: 500, prompt_ms: 250.0, predicted: Some((90, 1500.0)) };
+        assert_eq!(
+            timings_json(&t),
+            json!({"prompt_n":500,"prompt_ms":250.0,"prompt_per_second":2000.0,
+                   "predicted_n":90,"predicted_ms":1500.0,"predicted_per_second":60.0})
+        );
+        let untimed = Timings { prompt_n: 3, prompt_ms: 0.0, predicted: None };
+        assert_eq!(timings_json(&untimed), json!({"prompt_n":3,"prompt_ms":0.0,"prompt_per_second":0.0}));
     }
 
     #[tokio::test]
