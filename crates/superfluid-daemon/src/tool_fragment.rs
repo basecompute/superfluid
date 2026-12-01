@@ -31,7 +31,8 @@ pub struct ToolCallStream {
     scan_in_str: bool,
     scan_esc: bool,
     arg_cursor: Option<usize>,
-    sent_keys: Vec<String>,
+    /// Each argument sent so far, with the value it was sent with.
+    members: Vec<(String, serde_json::Value)>,
     schemas: Option<std::sync::Arc<crate::codec::ToolSchemas>>,
     gemma: GemmaScan,
 }
@@ -60,7 +61,7 @@ impl ToolCallStream {
             scan_in_str: false,
             scan_esc: false,
             arg_cursor: None,
-            sent_keys: Vec::new(),
+            members: Vec::new(),
             schemas: None,
             gemma: GemmaScan::default(),
         }
@@ -123,22 +124,30 @@ impl ToolCallStream {
                     self.emit(&mut out, "}".repeat(self.depth));
                 }
                 _ => {
+                    let parsed = match serde_json::from_str::<serde_json::Value>(arguments) {
+                        Ok(serde_json::Value::Object(m)) => m,
+                        _ => serde_json::Map::new(),
+                    };
                     if let Some((key, streamed)) = self.gemma.open_string.take() {
                         // The parse ends a string the body cut off at the body's end, so its
                         // value holds the text streamed so far and any held-back tail.
-                        let rest = match serde_json::from_str::<serde_json::Value>(arguments) {
-                            Ok(serde_json::Value::Object(m)) => match m.get(&key) {
-                                Some(serde_json::Value::String(v)) => {
-                                    v.strip_prefix(streamed.as_str()).map(str::to_string)
-                                }
-                                _ => None,
-                            },
+                        let rest = match parsed.get(&key) {
+                            Some(serde_json::Value::String(v)) => v.strip_prefix(streamed.as_str()),
                             _ => None,
                         };
-                        let rest = rest.unwrap_or_default();
+                        let rest = rest.unwrap_or_default().to_string();
                         self.emit(&mut out, format!("{}\"", json_string_body(&rest)));
+                        if let Some(last) = self.members.last_mut() {
+                            last.1 = serde_json::Value::String(streamed + &rest);
+                        }
                     }
-                    for (key, value) in missing_members(arguments, &self.sent_keys) {
+                    // A member not sent goes out now. So does one the parse settled differently
+                    // from what streamed (a repeated key, whose last value the parse keeps): sent
+                    // again, it is the later duplicate, the one a JSON reader keeps.
+                    for (key, value) in parsed {
+                        if self.members.iter().any(|(k, v)| *k == key && *v == value) {
+                            continue;
+                        }
                         self.emit(
                             &mut out,
                             format!(",{}:{}", serde_json::Value::String(key), value),
@@ -236,12 +245,12 @@ impl ToolCallStream {
         let closed = d.closed_args(&self.body, &mut cursor, self.schemas.as_deref());
         self.arg_cursor = cursor;
         for (key, value) in closed {
-            if self.sent_keys.contains(&key) {
+            if self.sent_key(&key) {
                 continue;
             }
-            let sep = if self.sent_keys.is_empty() { "{" } else { "," };
+            let sep = if self.members.is_empty() { "{" } else { "," };
             let fragment = format!("{sep}{}:{}", serde_json::Value::String(key.clone()), value);
-            self.sent_keys.push(key);
+            self.members.push((key, value));
             self.emit(out, fragment);
         }
     }
@@ -296,15 +305,17 @@ impl ToolCallStream {
             if v.is_empty() || (v.len() < GEMMA_QUOTE.len() && GEMMA_QUOTE.starts_with(v)) {
                 return;
             }
-            if self.sent_keys.contains(&key) {
-                // A repeated key: the parse keeps the last value, so the close sends what is left.
+            if self.sent_key(&key) {
+                // A repeated key: the parse keeps the last value, so the close sends what is left,
+                // that value included.
                 self.gemma.ended = true;
                 return;
             }
-            let sep = if self.sent_keys.is_empty() { "{" } else { "," };
+            let sep = if self.members.is_empty() { "{" } else { "," };
             if v.starts_with(GEMMA_QUOTE) {
                 let fragment = format!("{sep}{}:\"", serde_json::Value::String(key.clone()));
-                self.sent_keys.push(key.clone());
+                // Its value is set as the string closes.
+                self.members.push((key.clone(), serde_json::Value::Null));
                 self.emit(out, fragment);
                 self.gemma.cursor = v_at + GEMMA_QUOTE.len();
                 self.gemma.open_string = Some((key, String::new()));
@@ -320,14 +331,15 @@ impl ToolCallStream {
             }
             let used: usize = cs[..p].iter().map(|c| c.len_utf8()).sum();
             let fragment = format!("{sep}{}:{}", serde_json::Value::String(key.clone()), value);
-            self.sent_keys.push(key);
+            self.members.push((key, value));
             self.emit(out, fragment);
             self.gemma.cursor = v_at + used;
         }
     }
 
     /// Streams the open string argument's new text; true once its closing quote is consumed.
-    /// A tail that could be the start of the closing quote is held back for the next feed.
+    /// A tail that could be the start of the closing quote is held back for the next feed, and so
+    /// is trailing whitespace: if the body ends there, the parse trims it off the string.
     fn stream_gemma_string(&mut self, out: &mut Vec<ToolDelta>) -> bool {
         let rest = &self.body[self.gemma.cursor..];
         let (text, closed) = match rest.find(GEMMA_QUOTE) {
@@ -337,7 +349,8 @@ impl ToolCallStream {
                     .rev()
                     .find(|&h| rest.len() >= h && rest.ends_with(&GEMMA_QUOTE[..h]))
                     .unwrap_or(0);
-                (&rest[..rest.len() - hold], false)
+                let text = &rest[..rest.len() - hold];
+                (if hold == 0 { text.trim_end() } else { text }, false)
             }
         };
         let text = text.to_string();
@@ -349,10 +362,18 @@ impl ToolCallStream {
         if closed {
             fragment.push('"');
             self.gemma.cursor += GEMMA_QUOTE.len();
-            self.gemma.open_string = None;
+            if let Some((_, streamed)) = self.gemma.open_string.take() {
+                if let Some(last) = self.members.last_mut() {
+                    last.1 = serde_json::Value::String(streamed);
+                }
+            }
         }
         self.emit(out, fragment);
         closed
+    }
+
+    fn sent_key(&self, key: &str) -> bool {
+        self.members.iter().any(|(k, _)| k == key)
     }
 
     fn open(&mut self, out: &mut Vec<ToolDelta>, name: String) {
@@ -389,16 +410,6 @@ use crate::codec::GEMMA_QUOTE_STR as GEMMA_QUOTE;
 fn json_string_body(s: &str) -> String {
     let quoted = serde_json::Value::String(s.to_string()).to_string();
     quoted[1..quoted.len() - 1].to_string()
-}
-
-fn missing_members(arguments: &str, sent: &[String]) -> Vec<(String, serde_json::Value)> {
-    let Ok(serde_json::Value::Object(map)) = serde_json::from_str::<serde_json::Value>(arguments)
-    else {
-        return Vec::new();
-    };
-    map.into_iter()
-        .filter(|(k, _)| !sent.iter().any(|s| s == k))
-        .collect()
 }
 
 fn json_member_value_start(body: &str, key: &str) -> Option<usize> {
@@ -796,6 +807,10 @@ mod tests {
         "call:ping{}",
         "<|tool_call>call:f{x:1}<tool_call|>",
         "\ncall:f{x:<|\"|>1<|\"|>}",
+        "call:write_file{path:<|\"|>wrong.md<|\"|>,path:<|\"|>correct.md<|\"|>,content:<|\"|>hello<|\"|>}",
+        "call:f{n:1, m:<|\"|>a<|\"|>, n:2}",
+        "call:f{n:1, n:1, m:x}",
+        "call:f{s:<|\"|>a \n b<|\"|>, t:<|\"|> \n<|\"|>}",
     ];
 
     #[test]
@@ -842,6 +857,49 @@ mod tests {
         let body = "call:write_file{path:<|\"|>a.md<|\"|>,content:<|\"|>half a line <|";
         let (_, got, _) = drive_gemma(body, 4);
         assert_eq!(got["content"], "half a line <|");
+    }
+
+    #[test]
+    fn gemma_keeps_the_last_value_of_a_repeated_key() {
+        let body = "call:write_file{path:<|\"|>wrong.md<|\"|>,path:<|\"|>correct.md<|\"|>,content:<|\"|>hello<|\"|>}";
+        for step in [1, 2, 3, 5, 7, 64, 10_000] {
+            let (_, got, _) = drive_gemma(body, step);
+            assert_eq!(got["path"], "correct.md", "step {step}");
+            assert_eq!(got["content"], "hello", "step {step}");
+        }
+    }
+
+    #[test]
+    fn gemma_holds_back_whitespace_the_parse_may_trim() {
+        // Cut off after the whitespace: the parse trims it, and so must the stream.
+        for body in [
+            "call:write_file{content:<|\"|>hello\n ",
+            "call:write_file{path:<|\"|>a.md<|\"|>,content:<|\"|>hello \t\n",
+        ] {
+            for step in [1, 2, 3, 5, 7, 64, 10_000] {
+                let (_, got, _) = drive_gemma(body, step);
+                assert_eq!(got["content"], "hello", "step {step}: {body:?}");
+            }
+        }
+        let mut s = ToolCallStream::new(ToolFragmentMode::Gemma);
+        let d: String = s.feed("call:f{s:<|\"|>a \n").into_iter().map(|d| d.arguments).collect();
+        assert_eq!(d, "{\"s\":\"a", "the trailing whitespace waits");
+        let d: String = s.feed("b").into_iter().map(|d| d.arguments).collect();
+        assert_eq!(d, " \\nb", "and goes out once text follows it");
+    }
+
+    #[test]
+    fn delimited_keeps_the_last_value_of_a_repeated_parameter() {
+        let d = match qwen_wire() {
+            ToolFragmentMode::Delimited(d) => d,
+            _ => unreachable!(),
+        };
+        let body = "<function=w>\n<parameter=path>\nwrong.md\n</parameter>\n<parameter=path>\ncorrect.md\n</parameter>\n<parameter=n>\n1\n</parameter>\n</function>";
+        let (_, parsed) = d.parse(body, None).expect("parses");
+        let (_, args) = drive(qwen_wire(), &[body], &parsed);
+        let got: serde_json::Value = serde_json::from_str(&args).expect("JSON");
+        assert_eq!(got, serde_json::from_str::<serde_json::Value>(&parsed).unwrap());
+        assert_eq!(got["path"], "correct.md");
     }
 
     #[test]
