@@ -704,7 +704,7 @@ impl TextCodec for TemplateCodec {
         match &self.tool_wire {
             ToolWire::Envelope(e) => {
                 let (begin, end) = self.tool_call_delimiters()?;
-                e.structural_tag(tool_jsons, &begin, &end, at_least_one)
+                e.structural_tag_quoted(tool_jsons, &begin, &end, at_least_one, self.tool_string_quote())
             }
             ToolWire::Delimited(d) => {
                 let (begin, end) = self.tool_call_delimiters()?;
@@ -735,6 +735,7 @@ impl TextCodec for TemplateCodec {
             ToolWire::Delimited(d) => ToolFragmentMode::Delimited(d.clone()),
             ToolWire::Envelope(e) => match e {
                 crate::codec::ToolEnvelope::Json => ToolFragmentMode::Json,
+                crate::codec::ToolEnvelope::Gemma => ToolFragmentMode::Gemma,
                 _ => ToolFragmentMode::None,
             },
             ToolWire::Raw => ToolFragmentMode::Json,

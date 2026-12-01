@@ -316,12 +316,13 @@ impl LaneOutput {
         self.disp_tokens += tokens.len() as u32;
         let produced = self.disp_tokens;
         for run in self.disp_seg.split(tokens) {
-            let mut text = String::new();
-            for &t in &run.text {
-                text.push_str(&self.disp_utf8.push(&codec.token_bytes(t)));
-            }
             let channel = run.channel;
             let tool = channel == crate::wal::channel::TOOL_CALL;
+            let mut text = String::new();
+            for &t in &run.text {
+                let bytes = if tool { codec.tool_token_bytes(t) } else { codec.token_bytes(t) };
+                text.push_str(&self.disp_utf8.push(&bytes));
+            }
             // A tool-call run that only closes still says so: the stream finishes that call
             // there, before anything after it, and starts the next one afresh.
             let closes = tool && run.closes;
@@ -402,14 +403,19 @@ impl LaneOutput {
         let n_runs = runs.len().max(1);
         for (i, run) in runs.into_iter().enumerate() {
             let last = i + 1 == n_runs;
+            let channel = run.channel;
             let mut text = String::new();
             for &t in &run.text {
-                text.push_str(&self.utf8.push(&sink.codec.token_bytes(t)));
+                let bytes = if channel == crate::wal::channel::TOOL_CALL {
+                    sink.codec.tool_token_bytes(t)
+                } else {
+                    sink.codec.token_bytes(t)
+                };
+                text.push_str(&self.utf8.push(&bytes));
             }
             if last && terminal {
                 text.push_str(&self.utf8.flush());
             }
-            let channel = run.channel;
             let tool_closed = run.closes && channel == crate::wal::channel::TOOL_CALL;
             if channel == crate::wal::channel::TOOL_CALL {
                 self.tool_buf.push_str(&text);

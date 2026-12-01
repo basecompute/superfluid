@@ -6,6 +6,9 @@ use crate::codec::Delims;
 pub enum ToolFragmentMode {
     Json,
     Delimited(Delims),
+    /// Gemma 4's `call:name{key:value,...}` body: a `<|"|>`-quoted string argument streams as it
+    /// is written, any other argument once it is closed.
+    Gemma,
     None,
 }
 
@@ -28,8 +31,20 @@ pub struct ToolCallStream {
     scan_in_str: bool,
     scan_esc: bool,
     arg_cursor: Option<usize>,
-    sent_keys: Vec<String>,
+    /// Each argument sent so far, with the value it was sent with.
+    members: Vec<(String, serde_json::Value)>,
     schemas: Option<std::sync::Arc<crate::codec::ToolSchemas>>,
+    gemma: GemmaScan,
+}
+
+/// Where the Gemma scan stands: the byte offset in the body of the first argument text not yet
+/// streamed, the string argument still open (its key and the text sent of it), and whether the
+/// argument object has ended.
+#[derive(Default)]
+struct GemmaScan {
+    cursor: usize,
+    open_string: Option<(String, String)>,
+    ended: bool,
 }
 
 impl ToolCallStream {
@@ -46,8 +61,9 @@ impl ToolCallStream {
             scan_in_str: false,
             scan_esc: false,
             arg_cursor: None,
-            sent_keys: Vec::new(),
+            members: Vec::new(),
             schemas: None,
+            gemma: GemmaScan::default(),
         }
     }
 
@@ -80,6 +96,7 @@ impl ToolCallStream {
         match self.mode.clone() {
             ToolFragmentMode::Json => self.step_json(&mut out),
             ToolFragmentMode::Delimited(d) => self.step_delimited(&d, &mut out),
+            ToolFragmentMode::Gemma => self.step_gemma(&mut out),
             ToolFragmentMode::None => {}
         }
         out
@@ -93,6 +110,7 @@ impl ToolCallStream {
         match self.mode.clone() {
             ToolFragmentMode::Json => self.step_json(&mut out),
             ToolFragmentMode::Delimited(d) => self.step_delimited(&d, &mut out),
+            ToolFragmentMode::Gemma => self.step_gemma(&mut out),
             ToolFragmentMode::None => {}
         }
         if !self.opened || self.complete {
@@ -106,7 +124,30 @@ impl ToolCallStream {
                     self.emit(&mut out, "}".repeat(self.depth));
                 }
                 _ => {
-                    for (key, value) in missing_members(arguments, &self.sent_keys) {
+                    let parsed = match serde_json::from_str::<serde_json::Value>(arguments) {
+                        Ok(serde_json::Value::Object(m)) => m,
+                        _ => serde_json::Map::new(),
+                    };
+                    if let Some((key, streamed)) = self.gemma.open_string.take() {
+                        // The parse ends a string the body cut off at the body's end, so its
+                        // value holds the text streamed so far and any held-back tail.
+                        let rest = match parsed.get(&key) {
+                            Some(serde_json::Value::String(v)) => v.strip_prefix(streamed.as_str()),
+                            _ => None,
+                        };
+                        let rest = rest.unwrap_or_default().to_string();
+                        self.emit(&mut out, format!("{}\"", json_string_body(&rest)));
+                        if let Some(last) = self.members.last_mut() {
+                            last.1 = serde_json::Value::String(streamed + &rest);
+                        }
+                    }
+                    // A member not sent goes out now. So does one the parse settled differently
+                    // from what streamed (a repeated key, whose last value the parse keeps): sent
+                    // again, it is the later duplicate, the one a JSON reader keeps.
+                    for (key, value) in parsed {
+                        if self.members.iter().any(|(k, v)| *k == key && *v == value) {
+                            continue;
+                        }
                         self.emit(
                             &mut out,
                             format!(",{}:{}", serde_json::Value::String(key), value),
@@ -204,14 +245,135 @@ impl ToolCallStream {
         let closed = d.closed_args(&self.body, &mut cursor, self.schemas.as_deref());
         self.arg_cursor = cursor;
         for (key, value) in closed {
-            if self.sent_keys.contains(&key) {
+            if self.sent_key(&key) {
                 continue;
             }
-            let sep = if self.sent_keys.is_empty() { "{" } else { "," };
+            let sep = if self.members.is_empty() { "{" } else { "," };
             let fragment = format!("{sep}{}:{}", serde_json::Value::String(key.clone()), value);
-            self.sent_keys.push(key);
+            self.members.push((key, value));
             self.emit(out, fragment);
         }
+    }
+
+    fn step_gemma(&mut self, out: &mut Vec<ToolDelta>) {
+        use crate::codec::GEMMA_TOOL_OPEN;
+        if !self.opened {
+            let t = self.body.trim_start();
+            let t = t.strip_prefix(GEMMA_TOOL_OPEN).map_or(t, str::trim_start);
+            let Some(rest) = t.strip_prefix("call:") else {
+                // Not a Gemma call (or not yet): the route sends what it parses whole.
+                if !"call:".starts_with(t) && !GEMMA_TOOL_OPEN.starts_with(t) {
+                    self.complete = true;
+                }
+                return;
+            };
+            let Some(brace) = rest.find('{') else { return };
+            let name = rest[..brace].trim();
+            if name.is_empty() {
+                self.complete = true;
+                return;
+            }
+            let name = name.to_string();
+            self.gemma.cursor = self.body.len() - rest.len() + brace + 1;
+            self.open(out, name);
+        }
+        while !self.gemma.ended {
+            if self.gemma.open_string.is_some() {
+                if !self.stream_gemma_string(out) {
+                    return;
+                }
+                continue;
+            }
+            // The next member, read the way parse_gemma_tool_call reads it.
+            let rest = &self.body[self.gemma.cursor..];
+            let r = rest.trim_start_matches([' ', ',', '\n']);
+            if r.is_empty() {
+                return;
+            }
+            if r.starts_with('}') {
+                self.gemma.ended = true;
+                return;
+            }
+            let Some(k) = r.find([':', ',', '}', ']']) else { return };
+            if r.as_bytes()[k] != b':' {
+                self.gemma.ended = true;
+                return;
+            }
+            let key = r[..k].trim_end_matches([' ', '\n']).to_string();
+            let v = r[k + 1..].trim_start_matches([' ', '\n', '\t']);
+            let v_at = self.body.len() - v.len();
+            if v.is_empty() || (v.len() < GEMMA_QUOTE.len() && GEMMA_QUOTE.starts_with(v)) {
+                return;
+            }
+            if self.sent_key(&key) {
+                // A repeated key: the parse keeps the last value, so the close sends what is left,
+                // that value included.
+                self.gemma.ended = true;
+                return;
+            }
+            let sep = if self.members.is_empty() { "{" } else { "," };
+            if v.starts_with(GEMMA_QUOTE) {
+                let fragment = format!("{sep}{}:\"", serde_json::Value::String(key.clone()));
+                // Its value is set as the string closes.
+                self.members.push((key.clone(), serde_json::Value::Null));
+                self.emit(out, fragment);
+                self.gemma.cursor = v_at + GEMMA_QUOTE.len();
+                self.gemma.open_string = Some((key, String::new()));
+                continue;
+            }
+            // Any other value goes out once the parser stops short of the body's end: only then
+            // has the text that closes it arrived.
+            let cs: Vec<char> = v.chars().collect();
+            let mut p = 0;
+            let value = crate::codec::gemma_parse_value(&cs, &mut p, false);
+            if p >= cs.len() {
+                return;
+            }
+            let used: usize = cs[..p].iter().map(|c| c.len_utf8()).sum();
+            let fragment = format!("{sep}{}:{}", serde_json::Value::String(key.clone()), value);
+            self.members.push((key, value));
+            self.emit(out, fragment);
+            self.gemma.cursor = v_at + used;
+        }
+    }
+
+    /// Streams the open string argument's new text; true once its closing quote is consumed.
+    /// A tail that could be the start of the closing quote is held back for the next feed, and so
+    /// is trailing whitespace: if the body ends there, the parse trims it off the string.
+    fn stream_gemma_string(&mut self, out: &mut Vec<ToolDelta>) -> bool {
+        let rest = &self.body[self.gemma.cursor..];
+        let (text, closed) = match rest.find(GEMMA_QUOTE) {
+            Some(i) => (&rest[..i], true),
+            None => {
+                let hold = (1..GEMMA_QUOTE.len())
+                    .rev()
+                    .find(|&h| rest.len() >= h && rest.ends_with(&GEMMA_QUOTE[..h]))
+                    .unwrap_or(0);
+                let text = &rest[..rest.len() - hold];
+                (if hold == 0 { text.trim_end() } else { text }, false)
+            }
+        };
+        let text = text.to_string();
+        self.gemma.cursor += text.len();
+        let mut fragment = json_string_body(&text);
+        if let Some((_, streamed)) = self.gemma.open_string.as_mut() {
+            streamed.push_str(&text);
+        }
+        if closed {
+            fragment.push('"');
+            self.gemma.cursor += GEMMA_QUOTE.len();
+            if let Some((_, streamed)) = self.gemma.open_string.take() {
+                if let Some(last) = self.members.last_mut() {
+                    last.1 = serde_json::Value::String(streamed);
+                }
+            }
+        }
+        self.emit(out, fragment);
+        closed
+    }
+
+    fn sent_key(&self, key: &str) -> bool {
+        self.members.iter().any(|(k, _)| k == key)
     }
 
     fn open(&mut self, out: &mut Vec<ToolDelta>, name: String) {
@@ -242,14 +404,12 @@ impl ToolCallStream {
     }
 }
 
-fn missing_members(arguments: &str, sent: &[String]) -> Vec<(String, serde_json::Value)> {
-    let Ok(serde_json::Value::Object(map)) = serde_json::from_str::<serde_json::Value>(arguments)
-    else {
-        return Vec::new();
-    };
-    map.into_iter()
-        .filter(|(k, _)| !sent.iter().any(|s| s == k))
-        .collect()
+use crate::codec::GEMMA_QUOTE_STR as GEMMA_QUOTE;
+
+/// `s` as the inside of a JSON string literal.
+fn json_string_body(s: &str) -> String {
+    let quoted = serde_json::Value::String(s.to_string()).to_string();
+    quoted[1..quoted.len() - 1].to_string()
 }
 
 fn json_member_value_start(body: &str, key: &str) -> Option<usize> {
@@ -599,6 +759,171 @@ mod tests {
             !s.opened(),
             "an unfragmented call is emitted whole by the route"
         );
+    }
+
+    /// Feeds `body` in `step`-byte chunks (on char boundaries), finishes with the codec's own
+    /// parse, and checks the fragments reassemble to that parse.
+    fn drive_gemma(body: &str, step: usize) -> (Vec<String>, serde_json::Value, usize) {
+        let (_, parsed) = crate::codec::parse_gemma_tool_call(body).expect("the codec parses it");
+        let mut s = ToolCallStream::new(ToolFragmentMode::Gemma);
+        let (mut names, mut args, mut before_finish) = (Vec::new(), String::new(), 0);
+        let take = |deltas: Vec<ToolDelta>, names: &mut Vec<String>, args: &mut String| {
+            for d in deltas {
+                if d.opening {
+                    names.push(d.name);
+                } else {
+                    assert!(!names.is_empty(), "an arguments fragment preceded the name");
+                }
+                args.push_str(&d.arguments);
+            }
+        };
+        let mut i = 0;
+        while i < body.len() {
+            let mut j = (i + step).min(body.len());
+            while !body.is_char_boundary(j) {
+                j += 1;
+            }
+            take(s.feed(&body[i..j]), &mut names, &mut args);
+            i = j;
+        }
+        before_finish += args.len();
+        take(s.finish(&parsed), &mut names, &mut args);
+        let got: serde_json::Value = serde_json::from_str(&args)
+            .unwrap_or_else(|e| panic!("fragments are not JSON ({e}): {args}"));
+        let want: serde_json::Value = serde_json::from_str(&parsed).unwrap();
+        assert_eq!(got, want, "step {step}: {body}");
+        (names, got, before_finish)
+    }
+
+    const GEMMA_CALLS: &[&str] = &[
+        "call:write_file{path:<|\"|>notes/tea.md<|\"|>,content:<|\"|># Tea\n\nFirst \"brewed\" in China\\, <b>then</b> everywhere: 100% <|\"|>}",
+        "call:bash{command:ls -R}",
+        "call:grep{pattern:hello, world, path:notes.txt}",
+        "call:f{a:true, b:false, c:5, d:1.5, e:null, s:plain text}",
+        "call:f{a:<|\"|>x, y} z<|\"|>}",
+        "call:f{o:{k:v, n:<|\"|>q}<|\"|>}, l:[1, 2, 3], t:<|\"|>tail<|\"|>}",
+        "call:f{s:<|\"|>a <| b <|\" c <|\"| d<|\"|>}",
+        "call:f{s:<|\"|>caf\u{e9} \u{1f375}<|\"|>, n:2}",
+        "call:ping{}",
+        "<|tool_call>call:f{x:1}<tool_call|>",
+        "\ncall:f{x:<|\"|>1<|\"|>}",
+        "call:write_file{path:<|\"|>wrong.md<|\"|>,path:<|\"|>correct.md<|\"|>,content:<|\"|>hello<|\"|>}",
+        "call:f{n:1, m:<|\"|>a<|\"|>, n:2}",
+        "call:f{n:1, n:1, m:x}",
+        "call:f{s:<|\"|>a \n b<|\"|>, t:<|\"|> \n<|\"|>}",
+    ];
+
+    #[test]
+    fn gemma_reassembles_to_the_codec_parse_at_every_chunking() {
+        for body in GEMMA_CALLS {
+            for step in [1, 2, 3, 5, 7, 64, 10_000] {
+                let (names, _, _) = drive_gemma(body, step);
+                assert_eq!(names.len(), 1, "one call announced: {body}");
+            }
+        }
+    }
+
+    #[test]
+    fn gemma_streams_a_string_argument_while_it_is_written() {
+        let mut s = ToolCallStream::new(ToolFragmentMode::Gemma);
+        let d = s.feed("call:write_file{path:<|\"|>a.md<|\"|>,content:<|\"|>Hello");
+        assert!(d[0].opening && d[0].name == "write_file");
+        let sent: String = d.iter().map(|d| d.arguments.as_str()).collect();
+        assert_eq!(sent, "{\"path\":\"a.md\",\"content\":\"Hello");
+        let more: String = s.feed(" wor").into_iter().map(|d| d.arguments).collect();
+        assert_eq!(more, " wor", "each new piece of the string goes out as it arrives");
+        let more: String = s.feed("ld\n<|").into_iter().map(|d| d.arguments).collect();
+        assert_eq!(more, "ld\\n", "a tail that may open the closing quote waits");
+        let more: String = s.feed("\"|>}").into_iter().map(|d| d.arguments).collect();
+        assert_eq!(more, "\"");
+        let rest: String = s.finish("{\"path\":\"a.md\",\"content\":\"Hello world\\n\"}").into_iter().map(|d| d.arguments).collect();
+        assert_eq!(rest, "}");
+    }
+
+    #[test]
+    fn gemma_sends_a_bare_value_once_it_is_closed() {
+        let mut s = ToolCallStream::new(ToolFragmentMode::Gemma);
+        let d: String = s.feed("call:f{n:12").into_iter().map(|d| d.arguments).collect();
+        assert_eq!(d, "", "12 may still grow");
+        let d: String = s.feed("3, m").into_iter().map(|d| d.arguments).collect();
+        assert_eq!(d, "", "the comma alone does not close it: `123, m` could be one value");
+        let d: String = s.feed(":x").into_iter().map(|d| d.arguments).collect();
+        assert_eq!(d, "{\"n\":123");
+    }
+
+    #[test]
+    fn gemma_hands_over_a_string_the_body_cut_off() {
+        // The lane stopped mid-string (max_tokens): the parse keeps what was written.
+        let body = "call:write_file{path:<|\"|>a.md<|\"|>,content:<|\"|>half a line <|";
+        let (_, got, _) = drive_gemma(body, 4);
+        assert_eq!(got["content"], "half a line <|");
+    }
+
+    #[test]
+    fn gemma_keeps_the_last_value_of_a_repeated_key() {
+        let body = "call:write_file{path:<|\"|>wrong.md<|\"|>,path:<|\"|>correct.md<|\"|>,content:<|\"|>hello<|\"|>}";
+        for step in [1, 2, 3, 5, 7, 64, 10_000] {
+            let (_, got, _) = drive_gemma(body, step);
+            assert_eq!(got["path"], "correct.md", "step {step}");
+            assert_eq!(got["content"], "hello", "step {step}");
+        }
+    }
+
+    #[test]
+    fn gemma_holds_back_whitespace_the_parse_may_trim() {
+        // Cut off after the whitespace: the parse trims it, and so must the stream.
+        for body in [
+            "call:write_file{content:<|\"|>hello\n ",
+            "call:write_file{path:<|\"|>a.md<|\"|>,content:<|\"|>hello \t\n",
+        ] {
+            for step in [1, 2, 3, 5, 7, 64, 10_000] {
+                let (_, got, _) = drive_gemma(body, step);
+                assert_eq!(got["content"], "hello", "step {step}: {body:?}");
+            }
+        }
+        let mut s = ToolCallStream::new(ToolFragmentMode::Gemma);
+        let d: String = s.feed("call:f{s:<|\"|>a \n").into_iter().map(|d| d.arguments).collect();
+        assert_eq!(d, "{\"s\":\"a", "the trailing whitespace waits");
+        let d: String = s.feed("b").into_iter().map(|d| d.arguments).collect();
+        assert_eq!(d, " \\nb", "and goes out once text follows it");
+    }
+
+    #[test]
+    fn delimited_keeps_the_last_value_of_a_repeated_parameter() {
+        let d = match qwen_wire() {
+            ToolFragmentMode::Delimited(d) => d,
+            _ => unreachable!(),
+        };
+        let body = "<function=w>\n<parameter=path>\nwrong.md\n</parameter>\n<parameter=path>\ncorrect.md\n</parameter>\n<parameter=n>\n1\n</parameter>\n</function>";
+        let (_, parsed) = d.parse(body, None).expect("parses");
+        let (_, args) = drive(qwen_wire(), &[body], &parsed);
+        let got: serde_json::Value = serde_json::from_str(&args).expect("JSON");
+        assert_eq!(got, serde_json::from_str::<serde_json::Value>(&parsed).unwrap());
+        assert_eq!(got["path"], "correct.md");
+    }
+
+    #[test]
+    fn gemma_streams_most_of_a_long_file_before_the_close() {
+        let content = "line of the note\n".repeat(200);
+        let body = format!("call:write_file{{path:<|\"|>n.md<|\"|>,content:<|\"|>{content}<|\"|>}}");
+        let (_, got, before_finish) = drive_gemma(&body, 6);
+        assert_eq!(got["content"], content.as_str());
+        assert!(before_finish > content.len(), "streamed {before_finish} bytes before the close");
+    }
+
+    #[test]
+    fn gemma_leaves_non_calls_to_the_route() {
+        for text in ["I'll write the file now.", "{\"name\":\"f\"}", "call f{x:1}", "call:{x:1}"] {
+            let mut s = ToolCallStream::new(ToolFragmentMode::Gemma);
+            assert!(s.feed(text).is_empty(), "{text:?}");
+            assert!(!s.opened(), "{text:?} is sent whole by the route");
+            assert!(s.finish("{}").is_empty());
+        }
+        let mut s = ToolCallStream::new(ToolFragmentMode::Gemma);
+        for partial in ["\n", "<|tool", "_call>", "cal", "l:writ"] {
+            assert!(s.feed(partial).is_empty(), "too early to tell at {partial:?}");
+        }
+        assert!(s.feed("e{").first().is_some_and(|d| d.opening && d.name == "write"));
     }
 
     #[test]
