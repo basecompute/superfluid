@@ -2514,7 +2514,7 @@ pub(crate) async fn completions(
     let echo_offset = if req.echo { req.prompt.len() } else { 0 };
 
     if req.stream {
-        let body = completion_stream(daemon, req, max_tokens, params, extras, qos, hold).await?;
+        let body = completion_stream(daemon, model_name.clone(), req, max_tokens, params, extras, qos, hold).await?;
         return Ok(Generation {
             kind: Kind::Completion,
             id,
@@ -2615,6 +2615,7 @@ pub(crate) async fn completions(
 #[allow(clippy::too_many_arguments)]
 async fn completion_stream(
     daemon: Arc<Daemon>,
+    model_log: String,
     req: CompletionRequest,
     max_tokens: u32,
     params: GenParams,
@@ -2623,6 +2624,7 @@ async fn completion_stream(
     hold: Option<crate::keypolicy::ClientKey>,
 ) -> Result<Body, RunError> {
     let want_logprobs = req.logprobs.is_some();
+    let t0 = std::time::Instant::now();
     let admitted_daemon = Arc::clone(&daemon);
     let (req, session) = blocking(qos, hold.clone(), move || {
         let session = admitted_daemon.create(None, params)?;
@@ -2649,6 +2651,9 @@ async fn completion_stream(
         // prefix of the committed text and is flushed whole before the generation ends, so the
         // commits then carry nothing to send. Logprobs pair with the committed spans.
         let delta_mode = !want_logprobs;
+        // Stamped as tokens land, for the time to the first one; the decode is the scheduler's.
+        let decode = std::cell::RefCell::new(DecodeSpan::default());
+        let committed = std::cell::Cell::new(0u64);
         let cancels = daemon.cancel_registry();
         let dead = std::cell::Cell::new(false);
         // Stop strings: text goes out up to the first one (generation then stops), holding back
@@ -2698,7 +2703,10 @@ async fn completion_stream(
                 offset = req.prompt.len();
                 send(Frame::text(&req.prompt, None, None))?;
             }
-            let mut on_delta = |ch: u32, text: &str, _produced: u32, _closes: bool| {
+            let mut on_delta = |ch: u32, text: &str, produced: u32, _closes: bool| {
+                if !text.is_empty() {
+                    decode.borrow_mut().stamp(produced as u64);
+                }
                 if text.is_empty() || ch == channel::TOOL_CALL || dead.get() {
                     return;
                 }
@@ -2718,6 +2726,10 @@ async fn completion_stream(
                     ..
                 } = &ev.body
                 {
+                    if !span.is_empty() {
+                        committed.set(committed.get() + span.len() as u64);
+                        decode.borrow_mut().stamp(committed.get());
+                    }
                     let these: Vec<crate::scheduler::TokenLogprob> = if want_logprobs {
                         let mut q = lp_q.borrow_mut();
                         (0..span.len()).filter_map(|_| q.pop_front()).collect()
@@ -2748,6 +2760,10 @@ async fn completion_stream(
             if dead.get() {
                 return Err(DaemonError::Protocol("generation consumer gone"));
             }
+            let mut decode = *decode.borrow();
+            let first_tok = decode.first_token();
+            decode.finish();
+            decode.add_measured(out.decode);
             let st = stop_text.borrow();
             let stopped = st.stopped;
             // A held-back tail no stop string completed.
@@ -2761,12 +2777,21 @@ async fn completion_stream(
                 finish_reason(out.finish, out.tokens_generated, max_tokens, false)
             };
             let mut terminal = Frame::text("", None, Some(fin));
-            terminal.usage = Some(usage(
-                &daemon,
-                session,
-                out.tokens_generated,
+            let mut u = usage(&daemon, session, out.tokens_generated, out.warm_prefix);
+            u.timings = Some(access_log(
+                "POST /v1/completions (stream)",
+                &model_log,
+                u.prompt.unwrap_or(0),
                 out.warm_prefix,
+                out.tokens_generated as u64,
+                GenTiming {
+                    t0,
+                    first: first_tok,
+                    decode,
+                },
+                fin,
             ));
+            terminal.usage = Some(u);
             send(terminal)
         };
         run()

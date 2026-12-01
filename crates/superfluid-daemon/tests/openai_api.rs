@@ -2727,6 +2727,19 @@ fn completions_streaming_frames() {
     assert!(head.to_ascii_lowercase().contains("text/event-stream"));
     assert!(body.contains("text_completion"), "no completion chunks: {body}");
     assert!(body.contains("[DONE]"), "stream not terminated: {body}");
+    // The server's own timing rides the terminal chunk and only it, as on the chat stream.
+    let frames: Vec<serde_json::Value> = body
+        .lines()
+        .filter_map(|l| l.strip_prefix("data: "))
+        .filter(|l| *l != "[DONE]")
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let (last, rest) = frames.split_last().expect("a terminal chunk");
+    assert!(last["choices"][0]["finish_reason"].is_string(), "{last}");
+    assert!(last["timings"]["prompt_n"].as_u64().is_some_and(|n| n > 0), "{last}");
+    assert!(last["timings"]["prompt_ms"].as_f64().is_some(), "{last}");
+    assert!(last.get("usage").is_none(), "a streamed text completion still sends no usage");
+    assert!(rest.iter().all(|f| f.get("timings").is_none()), "{body}");
 }
 
 #[test]

@@ -146,12 +146,13 @@ pub(crate) fn frame_json(
     if chat {
         value["system_fingerprint"] = json!("superfluid");
     }
-    if chat || !streaming {
-        if let Some(usage) = &frame.usage {
+    if let Some(usage) = &frame.usage {
+        if chat || !streaming {
             value["usage"] = usage_json(usage);
-            if let Some(t) = &usage.timings {
-                value["timings"] = timings_json(t);
-            }
+        }
+        // A streamed text completion's chunks carry no usage, but its last one has the timings.
+        if let Some(t) = &usage.timings {
+            value["timings"] = timings_json(t);
         }
     }
     let mut extra = json!({});
