@@ -491,9 +491,13 @@ fn drain_and_exit(
     crate::events::emit("node.drain.start", serde_json::json!({"reason": asked, "timeout_secs": within.as_secs()}));
     // The deadline from the ask, whatever holds the rest up.
     let by = std::time::Instant::now() + within;
-    // The lanes first, so none starts work once the drain has begun; then no lane dials again.
-    // A leave waits only for work being started, but it is waited on no longer than the
-    // deadline, so a lane stuck some other way can still be cut when it passes.
+    // No lane dials again, before any is told to leave: an idle lane closes its link as soon as
+    // it is, and one that saw the links still open would take that for the head dropping it,
+    // say so, close it without lingering and set out to dial again.
+    links.leave();
+    // Then the lanes, so none starts work once the drain has begun. A leave waits only for work
+    // being started, but it is waited on no longer than the deadline, so a lane stuck some other
+    // way can still be cut when it passes.
     let leaver = node.connection();
     let (left_tx, left) = std::sync::mpsc::channel();
     let _ = std::thread::Builder::new().name("superfluid-leave".into()).spawn(move || {
@@ -503,7 +507,6 @@ fn drain_and_exit(
     if left.recv_timeout(by.saturating_duration_since(std::time::Instant::now())).is_err() && !within.is_zero() {
         tracing::warn!("the node's lanes did not take the leave before the drain window ran out");
     }
-    links.leave();
     while !lanes.iter().all(|l| l.is_finished()) && std::time::Instant::now() < by {
         std::thread::sleep(Duration::from_millis(100));
     }
