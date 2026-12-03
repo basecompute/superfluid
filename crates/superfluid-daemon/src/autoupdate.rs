@@ -1707,6 +1707,13 @@ mod update_tests {
         assert!(bin.is_none() && began.elapsed() < Duration::from_secs(5), "{lines:?}");
         assert_eq!(lines[1], "couldn't update superfluid to 99.0.0: another update of superfluid is running; staying on 98.0.0");
         drop(held);
+        // A child another test started while the lock was held keeps a copy of its file, and so the lock, until it
+        // execs: wait for the lock to come free before the next case, which takes it without waiting.
+        let free_by = Instant::now() + Duration::from_secs(10);
+        while crate::pulls::Lock::try_take(&versions.dir, "self").unwrap().is_none() {
+            assert!(Instant::now() < free_by, "the update lock stays held after it was let go");
+            std::thread::sleep(Duration::from_millis(10));
+        }
 
         // A download that does not check out.
         std::fs::write(dir.join(format!("superfluid-{}-99.0.0.tar.gz.sha256", target().unwrap())), format!("{}  x\n", "0".repeat(64))).unwrap();
