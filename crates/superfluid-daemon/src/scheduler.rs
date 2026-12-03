@@ -1524,21 +1524,26 @@ impl ParkJob {
 struct ParksInFlight(Arc<Mutex<HashMap<u64, Arc<ParkJob>>>>);
 
 impl ParksInFlight {
-    /// Before the job goes to the writer, so the writer can never be done with it first; the
-    /// session's older park still in flight, if any, which [`Self::withdraw`] puts back.
-    fn hand(&self, job: &Arc<ParkJob>) -> Option<Arc<ParkJob>> {
-        self.0.lock().expect("parks in flight").insert(job.session, Arc::clone(job))
-    }
-
-    /// `job` did not reach the writer: the park it replaced, still in flight, stands again.
-    fn withdraw(&self, job: &Arc<ParkJob>, replaced: Option<Arc<ParkJob>>) {
+    /// Hands `job` to the writer without waiting, and keeps it here until the writer is done
+    /// with it. The lock is held across the send, so the writer's [`Self::done`] runs before it
+    /// or after it, never between: a job the writer takes is always found here, and when the
+    /// writer's queue is full, the park `job` replaced goes back only if it is still in flight.
+    fn send(
+        &self,
+        tx: &std::sync::mpsc::SyncSender<ParkTask>,
+        job: Arc<ParkJob>,
+    ) -> Result<(), std::sync::mpsc::TrySendError<ParkTask>> {
+        let session = job.session;
         let mut parks = self.0.lock().expect("parks in flight");
-        if parks.get(&job.session).is_some_and(|held| Arc::ptr_eq(held, job)) {
+        let replaced = parks.insert(session, Arc::clone(&job));
+        let sent = tx.try_send(ParkTask::Write(job));
+        if sent.is_err() {
             match replaced {
-                Some(older) => parks.insert(job.session, older),
-                None => parks.remove(&job.session),
+                Some(older) => parks.insert(session, older),
+                None => parks.remove(&session),
             };
         }
+        sent
     }
 
     /// The writer is done with `job`, written or not. A newer park of the same session stays.
@@ -1600,7 +1605,8 @@ mod parks_in_flight_tests {
         });
         for job in [single(&dir, 7, 9), multi] {
             let in_flight = ParksInFlight::default();
-            assert!(in_flight.hand(&job).is_none());
+            let (tx, _rx) = std::sync::mpsc::sync_channel(1);
+            assert!(in_flight.send(&tx, Arc::clone(&job)).is_ok());
             let before = in_flight.parked(job.session).expect("in flight");
             job.write().unwrap();
             assert_eq!(park::read(&dir, job.session), Some(before), "session {}", job.session);
@@ -1610,31 +1616,88 @@ mod parks_in_flight_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// What the writer took off the queue: the job, for its `done`.
+    fn taken(rx: &std::sync::mpsc::Receiver<ParkTask>) -> Arc<ParkJob> {
+        match rx.try_recv() {
+            Ok(ParkTask::Write(job)) => job,
+            _ => panic!("a park write was queued"),
+        }
+    }
+
     #[test]
     fn the_newest_park_of_a_session_stands_until_it_is_written_or_removed() {
         let dir = dir("newest");
         let in_flight = ParksInFlight::default();
         let (older, newer) = (single(&dir, 7, 1), single(&dir, 7, 2));
-        in_flight.hand(&older);
-        let replaced = in_flight.hand(&newer);
-        assert!(replaced.as_ref().is_some_and(|r| Arc::ptr_eq(r, &older)));
+        let (tx, rx) = std::sync::mpsc::sync_channel(2);
+        in_flight.send(&tx, Arc::clone(&older)).unwrap();
+        in_flight.send(&tx, Arc::clone(&newer)).unwrap();
         // The older write ends first, as the one writer takes them in order.
-        in_flight.done(&older);
+        in_flight.done(&taken(&rx));
         assert_eq!(in_flight.parked(7), Some(newer.parked()));
-        in_flight.done(&newer);
+        in_flight.done(&taken(&rx));
         assert_eq!(in_flight.parked(7), None);
 
-        // A newer park the writer never got leaves the older one, still on its way, to resume from.
-        in_flight.hand(&older);
-        let replaced = in_flight.hand(&newer);
-        in_flight.withdraw(&newer, replaced);
-        assert_eq!(in_flight.parked(7), Some(older.parked()));
-
-        // A session whose park is removed resumes from it no more.
+        // A session whose park is removed resumes from it no more, and the write's end does not
+        // bring it back.
+        in_flight.send(&tx, Arc::clone(&older)).unwrap();
         in_flight.forget(7);
         assert_eq!(in_flight.parked(7), None);
-        in_flight.done(&older);
+        in_flight.done(&taken(&rx));
         assert_eq!(in_flight.parked(7), None);
+    }
+
+    #[test]
+    fn a_park_the_full_queue_refuses_leaves_only_a_park_still_in_flight() {
+        let dir = dir("refused");
+        let in_flight = ParksInFlight::default();
+        let (older, newer, other) = (single(&dir, 7, 1), single(&dir, 7, 2), single(&dir, 9, 3));
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+
+        // The older park still waits in the queue: it is what the session resumes from.
+        in_flight.send(&tx, Arc::clone(&older)).unwrap();
+        assert!(in_flight.send(&tx, Arc::clone(&newer)).is_err());
+        assert_eq!(in_flight.parked(7), Some(older.parked()));
+        in_flight.done(&taken(&rx));
+        assert_eq!(in_flight.parked(7), None);
+
+        // The older park was written before the newer one was refused: nothing of the session
+        // stays, since no write is left to take it out again.
+        in_flight.send(&tx, Arc::clone(&older)).unwrap();
+        in_flight.done(&taken(&rx));
+        in_flight.send(&tx, Arc::clone(&other)).unwrap();
+        assert!(in_flight.send(&tx, Arc::clone(&newer)).is_err());
+        assert_eq!(in_flight.parked(7), None);
+        assert_eq!(in_flight.parked(9), Some(other.parked()));
+    }
+
+    #[test]
+    fn every_park_leaves_once_the_writer_is_done_whatever_the_queue_refused() {
+        // A writer as the scheduler's, against parks sent faster than it takes them, so the
+        // queue is often full and writes end between a send and its refusal. Each session parks
+        // twice and no more: a park left behind is not replaced by a later one of its session.
+        let dir = dir("drained");
+        let in_flight = ParksInFlight::default();
+        let (tx, rx) = std::sync::mpsc::sync_channel::<ParkTask>(1);
+        let writer = {
+            let in_flight = in_flight.clone();
+            std::thread::spawn(move || {
+                while let Ok(ParkTask::Write(job)) = rx.recv() {
+                    std::thread::yield_now();
+                    in_flight.done(&job);
+                }
+            })
+        };
+        let mut refused = 0;
+        for n in 0..20_000u64 {
+            if in_flight.send(&tx, single(&dir, n / 2, n as u8)).is_err() {
+                refused += 1;
+            }
+        }
+        drop(tx);
+        writer.join().unwrap();
+        assert!(refused > 0, "the queue never filled");
+        assert!(in_flight.0.lock().unwrap().is_empty(), "a park outlived its write ({refused} refused)");
     }
 }
 
@@ -3527,16 +3590,9 @@ impl Scheduler {
             sealed,
             spaces: None,
         };
-        let job = Arc::new(job);
-        let replaced = self.parks_in_flight.hand(&job);
         let sent = self
-            .park_tx
-            .as_ref()
-            .expect("writer exists with park_dir")
-            .try_send(ParkTask::Write(Arc::clone(&job)));
-        if sent.is_err() {
-            self.parks_in_flight.withdraw(&job, replaced);
-        }
+            .parks_in_flight
+            .send(self.park_tx.as_ref().expect("writer exists with park_dir"), Arc::new(job));
         match sent {
             Ok(()) => {
                 if self.lanes[i].job.extras.ephemeral {
@@ -3674,16 +3730,9 @@ impl Scheduler {
             sealed: Vec::new(),
             spaces: Some(parked),
         };
-        let job = Arc::new(job);
-        let replaced = self.parks_in_flight.hand(&job);
         let sent = self
-            .park_tx
-            .as_ref()
-            .expect("writer exists with park_dir")
-            .try_send(ParkTask::Write(Arc::clone(&job)));
-        if sent.is_err() {
-            self.parks_in_flight.withdraw(&job, replaced);
-        }
+            .parks_in_flight
+            .send(self.park_tx.as_ref().expect("writer exists with park_dir"), Arc::new(job));
         match sent {
             Ok(()) => {
                 if self.lanes[i].job.extras.ephemeral {
