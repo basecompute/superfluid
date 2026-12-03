@@ -159,10 +159,10 @@ impl TemplateCodec {
         });
         env.add_function("strftime_now", move |_fmt: String| pinned_date.clone());
         env.add_filter("tojson", hf_tojson);
-        env.add_template_owned("chat", source)
+        env.add_template_owned("chat", neutralize_generation_tags(&source).into_owned())
             .map_err(|_| Status::Unsupported)?;
         if let Some(t) = tool_source {
-            env.add_template_owned("chat_tools", t)
+            env.add_template_owned("chat_tools", neutralize_generation_tags(&t).into_owned())
                 .map_err(|_| Status::Unsupported)?;
         }
 
@@ -1167,6 +1167,75 @@ mod effort_ladder_tests {
 
 /// `tojson` as chat templates expect it: Python's `json.dumps` separators and indentation,
 /// characters unescaped.
+/// Hugging Face's `{% generation %}` … `{% endgeneration %}` (transformers' assistant-mask
+/// extension, which renders its body unchanged) is no minijinja statement, so a template that wraps
+/// its assistant turns in it (Inkling 2's) did not compile and the model was served raw. Each tag
+/// becomes a block that renders its body as is, `{% if true %}` / `{% endif %}`, keeping the tag's
+/// whitespace-control marks so the output is what transformers renders.
+fn neutralize_generation_tags(src: &str) -> std::borrow::Cow<'_, str> {
+    if !src.contains("generation") {
+        return std::borrow::Cow::Borrowed(src);
+    }
+    let mut out = String::with_capacity(src.len());
+    let mut rest = src;
+    while let Some(i) = rest.find("{%") {
+        out.push_str(&rest[..i]);
+        let at = &rest[i..];
+        match generation_tag(at) {
+            Some((len, open, close, end)) => {
+                out.push_str("{%");
+                out.push_str(open);
+                out.push_str(if end { " endif " } else { " if true " });
+                out.push_str(close);
+                out.push_str("%}");
+                rest = &at[len..];
+            }
+            None => {
+                out.push_str("{%");
+                rest = &at[2..];
+            }
+        }
+    }
+    out.push_str(rest);
+    std::borrow::Cow::Owned(out)
+}
+
+/// A `{%[-+] generation|endgeneration [-+]%}` tag at the start of `s`: its length, its opening and
+/// closing whitespace-control marks, and whether it ends the block.
+fn generation_tag(s: &str) -> Option<(usize, &str, &str, bool)> {
+    let b = s.as_bytes();
+    let ws = |mut i: usize| {
+        while b.get(i).is_some_and(|c| c.is_ascii_whitespace()) {
+            i += 1;
+        }
+        i
+    };
+    let mut i = 2;
+    let open = if matches!(b.get(i), Some(b'-' | b'+')) {
+        i += 1;
+        &s[2..3]
+    } else {
+        ""
+    };
+    i = ws(i);
+    let end = if s[i..].starts_with("endgeneration") {
+        true
+    } else if s[i..].starts_with("generation") {
+        false
+    } else {
+        return None;
+    };
+    i = ws(i + if end { "endgeneration".len() } else { "generation".len() });
+    let close_at = i;
+    if matches!(b.get(i), Some(b'-' | b'+')) {
+        i += 1;
+    }
+    s[i..].starts_with("%}").then(|| (i + 2, open, &s[close_at..i], end))
+}
+
+/// The `tojson` filter as transformers registers it, `json.dumps(x, ensure_ascii=False, indent=…,
+/// separators=…, sort_keys=…)`. Without `sort_keys` / `separators` the output is byte for byte what
+/// it was (the marker walker is calibrated on it).
 fn hf_tojson(
     value: &Value,
     indent: Option<Value>,
@@ -1177,6 +1246,8 @@ fn hf_tojson(
         Some(i) => Some(i),
         None => args.get("indent")?,
     };
+    let sort_keys: Option<bool> = args.get("sort_keys")?;
+    let separators: Option<Value> = args.get("separators")?;
     args.assert_all_used()?;
     let indent = match indent {
         None => None,
@@ -1186,20 +1257,31 @@ fn hf_tojson(
             None => Some(usize::try_from(v)?),
         },
     };
-    let mut out = Vec::<u8>::new();
-    let written = match indent {
-        Some(n) => {
-            let pad = " ".repeat(n);
-            let formatter = serde_json::ser::PrettyFormatter::with_indent(pad.as_bytes());
-            serde::Serialize::serialize(value, &mut serde_json::Serializer::with_formatter(&mut out, formatter))
-        }
-        None => serde::Serialize::serialize(value, &mut serde_json::Serializer::with_formatter(&mut out, PyJsonFormatter)),
+    let separators = match separators {
+        Some(v) if !v.is_none() => Some(
+            v.try_iter()?
+                .map(|p| p.as_str().map(|s| s.as_bytes().to_vec()))
+                .collect::<Option<Vec<_>>>()
+                .filter(|p| p.len() == 2)
+                .ok_or_else(|| {
+                    minijinja::Error::new(
+                        minijinja::ErrorKind::InvalidOperation,
+                        "tojson: separators must be two strings, (item, key)",
+                    )
+                })?,
+        ),
+        _ => None,
     };
     let unwritable = |e: &dyn std::fmt::Display| {
         minijinja::Error::new(minijinja::ErrorKind::InvalidOperation, format!("cannot serialize to JSON: {e}"))
     };
-    written.map_err(|e| unwritable(&e))?;
-    let s = String::from_utf8(out).map_err(|e| unwritable(&e))?;
+    let out = if sort_keys.unwrap_or(false) {
+        let v = serde_json::to_value(value).map_err(|e| unwritable(&e))?;
+        write_json(&sorted_keys(v), indent, separators)
+    } else {
+        write_json(value, indent, separators)
+    };
+    let s = String::from_utf8(out.map_err(|e| unwritable(&e))?).map_err(|e| unwritable(&e))?;
     if !ensure_ascii.unwrap_or(false) {
         return Ok(Value::from_safe_string(s));
     }
@@ -1215,6 +1297,126 @@ fn hf_tojson(
         }
     }
     Ok(Value::from_safe_string(ascii))
+}
+
+/// `v` laid out as `json.dumps` lays it out: its default separators, or `indent` as before, or the
+/// given `(item, key)` separators (with `indent`, a newline and the indent follow each item one).
+fn write_json<T: serde::Serialize + ?Sized>(
+    v: &T,
+    indent: Option<usize>,
+    separators: Option<Vec<Vec<u8>>>,
+) -> serde_json::Result<Vec<u8>> {
+    let mut out = Vec::<u8>::new();
+    match (indent, separators) {
+        (None, None) => v.serialize(&mut serde_json::Serializer::with_formatter(&mut out, PyJsonFormatter))?,
+        (Some(n), None) => {
+            let pad = " ".repeat(n);
+            let formatter = serde_json::ser::PrettyFormatter::with_indent(pad.as_bytes());
+            v.serialize(&mut serde_json::Serializer::with_formatter(&mut out, formatter))?
+        }
+        (indent, Some(mut seps)) => {
+            let key = seps.pop().unwrap_or_default();
+            let item = seps.pop().unwrap_or_default();
+            let formatter = SeparatorsFormatter { item, key, indent: indent.map(|n| vec![b' '; n]), level: 0, has_value: false };
+            v.serialize(&mut serde_json::Serializer::with_formatter(&mut out, formatter))?
+        }
+    }
+    Ok(out)
+}
+
+/// `sort_keys=True`: every object's keys in code-point order, as Python sorts them.
+fn sorted_keys(v: serde_json::Value) -> serde_json::Value {
+    match v {
+        serde_json::Value::Object(m) => {
+            let mut entries: Vec<(String, serde_json::Value)> = m.into_iter().map(|(k, v)| (k, sorted_keys(v))).collect();
+            entries.sort_by(|a, b| a.0.cmp(&b.0));
+            serde_json::Value::Object(entries.into_iter().collect())
+        }
+        serde_json::Value::Array(a) => serde_json::Value::Array(a.into_iter().map(sorted_keys).collect()),
+        other => other,
+    }
+}
+
+/// `json.dumps(..., separators=(item, key), indent=…)`.
+struct SeparatorsFormatter {
+    item: Vec<u8>,
+    key: Vec<u8>,
+    indent: Option<Vec<u8>>,
+    level: usize,
+    has_value: bool,
+}
+
+impl SeparatorsFormatter {
+    fn newline<W: ?Sized + std::io::Write>(&self, w: &mut W) -> std::io::Result<()> {
+        if let Some(pad) = &self.indent {
+            w.write_all(b"\n")?;
+            for _ in 0..self.level {
+                w.write_all(pad)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn open<W: ?Sized + std::io::Write>(&mut self, w: &mut W, bracket: &[u8]) -> std::io::Result<()> {
+        self.level += 1;
+        self.has_value = false;
+        w.write_all(bracket)
+    }
+
+    fn close<W: ?Sized + std::io::Write>(&mut self, w: &mut W, bracket: &[u8]) -> std::io::Result<()> {
+        self.level -= 1;
+        if self.has_value {
+            self.newline(w)?;
+        }
+        w.write_all(bracket)
+    }
+
+    fn entry<W: ?Sized + std::io::Write>(&mut self, w: &mut W, first: bool) -> std::io::Result<()> {
+        if !first {
+            w.write_all(&self.item)?;
+        }
+        self.newline(w)
+    }
+}
+
+impl serde_json::ser::Formatter for SeparatorsFormatter {
+    fn begin_array<W: ?Sized + std::io::Write>(&mut self, w: &mut W) -> std::io::Result<()> {
+        self.open(w, b"[")
+    }
+
+    fn end_array<W: ?Sized + std::io::Write>(&mut self, w: &mut W) -> std::io::Result<()> {
+        self.close(w, b"]")
+    }
+
+    fn begin_array_value<W: ?Sized + std::io::Write>(&mut self, w: &mut W, first: bool) -> std::io::Result<()> {
+        self.entry(w, first)
+    }
+
+    fn end_array_value<W: ?Sized + std::io::Write>(&mut self, _w: &mut W) -> std::io::Result<()> {
+        self.has_value = true;
+        Ok(())
+    }
+
+    fn begin_object<W: ?Sized + std::io::Write>(&mut self, w: &mut W) -> std::io::Result<()> {
+        self.open(w, b"{")
+    }
+
+    fn end_object<W: ?Sized + std::io::Write>(&mut self, w: &mut W) -> std::io::Result<()> {
+        self.close(w, b"}")
+    }
+
+    fn begin_object_key<W: ?Sized + std::io::Write>(&mut self, w: &mut W, first: bool) -> std::io::Result<()> {
+        self.entry(w, first)
+    }
+
+    fn begin_object_value<W: ?Sized + std::io::Write>(&mut self, w: &mut W) -> std::io::Result<()> {
+        w.write_all(&self.key)
+    }
+
+    fn end_object_value<W: ?Sized + std::io::Write>(&mut self, _w: &mut W) -> std::io::Result<()> {
+        self.has_value = true;
+        Ok(())
+    }
 }
 
 /// `json.dumps`'s default separators: `", "` between items, `": "` after a key.
@@ -1279,10 +1481,76 @@ mod tojson_tests {
     }
 
     #[test]
-    fn layout_changing_keywords_are_still_refused() {
-        let v = serde_json::json!({"b": 1, "a": 2});
-        assert!(render("{{ v | tojson(sort_keys=True) }}", v.clone()).is_err());
-        assert!(render("{{ v | tojson(separators=[',', ':']) }}", v).is_err());
+    fn sort_keys_and_separators_lay_out_as_json_dumps() {
+        // Expected strings are Python's json.dumps(v, ensure_ascii=False, ...) output.
+        let v = serde_json::json!({"b": 1, "a": [1, {"d": 2, "c": "é"}], "e": {}});
+        let r = |src: &str| render(src, v.clone()).unwrap();
+        assert_eq!(r("{{ v | tojson(sort_keys=True) }}"), r#"{"a": [1, {"c": "é", "d": 2}], "b": 1, "e": {}}"#);
+        assert_eq!(r("{{ v | tojson(separators=(',', ':')) }}"), r#"{"b":1,"a":[1,{"d":2,"c":"é"}],"e":{}}"#);
+        assert_eq!(r("{{ v | tojson(separators=[',', ':']) }}"), r#"{"b":1,"a":[1,{"d":2,"c":"é"}],"e":{}}"#);
+        assert_eq!(
+            r("{{ v | tojson(sort_keys=true, separators=(',', ':')) }}"),
+            r#"{"a":[1,{"c":"é","d":2}],"b":1,"e":{}}"#
+        );
+        assert_eq!(
+            r("{{ v | tojson(indent=2, separators=(',', ': '), sort_keys=True) }}"),
+            "{\n  \"a\": [\n    1,\n    {\n      \"c\": \"é\",\n      \"d\": 2\n    }\n  ],\n  \"b\": 1,\n  \"e\": {}\n}"
+        );
+        assert_eq!(
+            r("{{ v | tojson(indent=2, separators=(', ', ': ')) }}"),
+            "{\n  \"b\": 1, \n  \"a\": [\n    1, \n    {\n      \"d\": 2, \n      \"c\": \"é\"\n    }\n  ], \n  \"e\": {}\n}"
+        );
+        assert_eq!(render("{{ v | tojson(indent=2, separators=(',', ':')) }}", serde_json::json!([[]])).unwrap(), "[\n  []\n]");
+        assert_eq!(r("{{ v | tojson(sort_keys=False, separators=none) }}"), r("{{ v | tojson }}"), "the defaults, spelled out");
+        assert_eq!(
+            r("{{ v | tojson(sort_keys=True, ensure_ascii=True) }}"),
+            "{\"a\": [1, {\"c\": \"\\u00e9\", \"d\": 2}], \"b\": 1, \"e\": {}}"
+        );
+    }
+
+    #[test]
+    fn malformed_separators_and_unknown_keywords_are_refused() {
+        let v = serde_json::json!({"b": 1});
+        assert!(render("{{ v | tojson(separators=(',',)) }}", v.clone()).is_err());
+        assert!(render("{{ v | tojson(separators=(',', 1)) }}", v.clone()).is_err());
+        assert!(render("{{ v | tojson(separators=',: ') }}", v.clone()).is_err());
+        assert_eq!(
+            render("{{ v | tojson(separators=',:') }}", v.clone()).unwrap(),
+            r#"{"b":1}"#,
+            "a two-character string unpacks to (item, key), as in Python"
+        );
+        assert!(render("{{ v | tojson(default=1) }}", v).is_err());
+    }
+}
+
+#[cfg(test)]
+mod generation_tag_tests {
+    use super::*;
+
+    fn render(src: &str) -> String {
+        let mut env = Environment::new();
+        env.add_template_owned("t", neutralize_generation_tags(src).into_owned()).expect("compiles");
+        env.get_template("t").unwrap().render(context! { x => "X" }).unwrap()
+    }
+
+    #[test]
+    fn the_block_renders_its_body_with_the_tags_trim_marks() {
+        assert_eq!(render("a{% generation %}{{ x }}{% endgeneration %}b"), "aXb");
+        assert_eq!(render("a  {%- generation -%}  {{ x }}  {%- endgeneration -%}  b"), "aXb");
+        assert_eq!(render("a  {%- generation %} {{ x }} {% endgeneration -%}  b"), "a X b");
+        assert_eq!(render("a {%generation%}{{x}}{%endgeneration%} b"), "a X b");
+        assert_eq!(render("{% for i in [1, 2] %}{% generation %}{{ i }}{% endgeneration %}{% endfor %}"), "12");
+    }
+
+    #[test]
+    fn other_statements_and_text_are_left_alone() {
+        let src = "{% set generation = 'g' %}{{ generation }} {% if generation %}y{% endif %} \
+                   {% set generations = 2 %}{{ generations }}";
+        assert_eq!(neutralize_generation_tags("{{ x }}"), std::borrow::Cow::Borrowed("{{ x }}"));
+        assert!(neutralize_generation_tags("{% generationx %}").contains("generationx"));
+        let out = neutralize_generation_tags(src);
+        assert!(out.contains("{% set generation = 'g' %}") && out.contains("{% set generations = 2 %}"), "{out}");
+        assert!(neutralize_generation_tags("{% if generation %}").contains("{% if generation %}"));
     }
 }
 
