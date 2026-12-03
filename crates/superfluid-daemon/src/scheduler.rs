@@ -1483,7 +1483,7 @@ impl From<&str> for ParkRefused {
 }
 
 enum ParkTask {
-    Write(Box<ParkJob>),
+    Write(Arc<ParkJob>),
     Remove { dir: PathBuf, session: u64 },
     /// A prompt prefix kept across restarts, found again by its tokens.
     WritePrefix { dir: PathBuf, tokens: Vec<u32>, encoding: u8, sealed: Vec<u8> },
@@ -1497,6 +1497,208 @@ struct ParkJob {
     encoding: u8,
     sealed: Vec<u8>,
     spaces: Option<Vec<park::ParkedSpace>>,
+}
+
+impl ParkJob {
+    /// The park as [`park::read`] gives it back once it is written.
+    fn parked(&self) -> park::Parked {
+        match &self.spaces {
+            Some(spaces) => park::Parked::spaces(self.covered, self.digest, spaces.clone()),
+            None => park::Parked::single(self.covered, self.digest, self.encoding, self.sealed.clone()),
+        }
+    }
+
+    fn write(&self) -> std::io::Result<()> {
+        match &self.spaces {
+            Some(spaces) => park::write_v3(&self.dir, self.session, self.covered, self.digest, spaces),
+            None => park::write(&self.dir, self.session, self.covered, self.digest, self.encoding, &self.sealed),
+        }
+    }
+}
+
+/// The parks handed to the writer and not on disk yet, by session. A session readmitted soon
+/// after it was preempted, as an agent is once the chat that preempted it answers, may come
+/// back before its park is written, and resumes from the copy here: without it, it started
+/// cold. The copy is the one the writer holds, so it costs no more memory.
+#[derive(Clone, Default)]
+struct ParksInFlight(Arc<Mutex<HashMap<u64, Arc<ParkJob>>>>);
+
+impl ParksInFlight {
+    /// Hands `job` to the writer without waiting, and keeps it here until the writer is done
+    /// with it. The lock is held across the send, so the writer's [`Self::done`] runs before it
+    /// or after it, never between: a job the writer takes is always found here, and when the
+    /// writer's queue is full, the park `job` replaced goes back only if it is still in flight.
+    fn send(
+        &self,
+        tx: &std::sync::mpsc::SyncSender<ParkTask>,
+        job: Arc<ParkJob>,
+    ) -> Result<(), std::sync::mpsc::TrySendError<ParkTask>> {
+        let session = job.session;
+        let mut parks = self.0.lock().expect("parks in flight");
+        let replaced = parks.insert(session, Arc::clone(&job));
+        let sent = tx.try_send(ParkTask::Write(job));
+        if sent.is_err() {
+            match replaced {
+                Some(older) => parks.insert(session, older),
+                None => parks.remove(&session),
+            };
+        }
+        sent
+    }
+
+    /// The writer is done with `job`, written or not. A newer park of the same session stays.
+    fn done(&self, job: &Arc<ParkJob>) {
+        let mut parks = self.0.lock().expect("parks in flight");
+        if parks.get(&job.session).is_some_and(|held| Arc::ptr_eq(held, job)) {
+            parks.remove(&job.session);
+        }
+    }
+
+    /// The session's park is being removed: it resumes from it no more.
+    fn forget(&self, session: u64) {
+        self.0.lock().expect("parks in flight").remove(&session);
+    }
+
+    fn parked(&self, session: u64) -> Option<park::Parked> {
+        let job = self.0.lock().expect("parks in flight").get(&session).cloned();
+        job.map(|job| job.parked())
+    }
+}
+
+#[cfg(test)]
+mod parks_in_flight_tests {
+    use super::*;
+    use superfluid_abi::space_kind;
+
+    fn dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("superfluid-parks-in-flight-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        dir
+    }
+
+    fn single(dir: &std::path::Path, session: u64, fill: u8) -> Arc<ParkJob> {
+        Arc::new(ParkJob {
+            dir: dir.to_path_buf(),
+            session,
+            covered: 256,
+            digest: 0xfeed,
+            encoding: encoding::LOSSLESS,
+            sealed: vec![fill; 64],
+            spaces: None,
+        })
+    }
+
+    #[test]
+    fn a_park_in_flight_reads_as_its_file_will() {
+        let dir = dir("as-written");
+        let multi = Arc::new(ParkJob {
+            dir: dir.clone(),
+            session: 8,
+            covered: 512,
+            digest: 0xbeef,
+            encoding: encoding::Q8,
+            sealed: Vec::new(),
+            spaces: Some(vec![
+                park::ParkedSpace { space_id: 2, kind: space_kind::RECURRENT_BLOB, encoding: encoding::LOSSLESS, sealed: vec![3; 40] },
+                park::ParkedSpace { space_id: 1, kind: space_kind::PAGED_TOKEN_KV, encoding: encoding::Q8, sealed: vec![5; 96] },
+            ]),
+        });
+        for job in [single(&dir, 7, 9), multi] {
+            let in_flight = ParksInFlight::default();
+            let (tx, _rx) = std::sync::mpsc::sync_channel(1);
+            assert!(in_flight.send(&tx, Arc::clone(&job)).is_ok());
+            let before = in_flight.parked(job.session).expect("in flight");
+            job.write().unwrap();
+            assert_eq!(park::read(&dir, job.session), Some(before), "session {}", job.session);
+            in_flight.done(&job);
+            assert_eq!(in_flight.parked(job.session), None, "written, it is read from its file");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// What the writer took off the queue: the job, for its `done`.
+    fn taken(rx: &std::sync::mpsc::Receiver<ParkTask>) -> Arc<ParkJob> {
+        match rx.try_recv() {
+            Ok(ParkTask::Write(job)) => job,
+            _ => panic!("a park write was queued"),
+        }
+    }
+
+    #[test]
+    fn the_newest_park_of_a_session_stands_until_it_is_written_or_removed() {
+        let dir = dir("newest");
+        let in_flight = ParksInFlight::default();
+        let (older, newer) = (single(&dir, 7, 1), single(&dir, 7, 2));
+        let (tx, rx) = std::sync::mpsc::sync_channel(2);
+        in_flight.send(&tx, Arc::clone(&older)).unwrap();
+        in_flight.send(&tx, Arc::clone(&newer)).unwrap();
+        // The older write ends first, as the one writer takes them in order.
+        in_flight.done(&taken(&rx));
+        assert_eq!(in_flight.parked(7), Some(newer.parked()));
+        in_flight.done(&taken(&rx));
+        assert_eq!(in_flight.parked(7), None);
+
+        // A session whose park is removed resumes from it no more, and the write's end does not
+        // bring it back.
+        in_flight.send(&tx, Arc::clone(&older)).unwrap();
+        in_flight.forget(7);
+        assert_eq!(in_flight.parked(7), None);
+        in_flight.done(&taken(&rx));
+        assert_eq!(in_flight.parked(7), None);
+    }
+
+    #[test]
+    fn a_park_the_full_queue_refuses_leaves_only_a_park_still_in_flight() {
+        let dir = dir("refused");
+        let in_flight = ParksInFlight::default();
+        let (older, newer, other) = (single(&dir, 7, 1), single(&dir, 7, 2), single(&dir, 9, 3));
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+
+        // The older park still waits in the queue: it is what the session resumes from.
+        in_flight.send(&tx, Arc::clone(&older)).unwrap();
+        assert!(in_flight.send(&tx, Arc::clone(&newer)).is_err());
+        assert_eq!(in_flight.parked(7), Some(older.parked()));
+        in_flight.done(&taken(&rx));
+        assert_eq!(in_flight.parked(7), None);
+
+        // The older park was written before the newer one was refused: nothing of the session
+        // stays, since no write is left to take it out again.
+        in_flight.send(&tx, Arc::clone(&older)).unwrap();
+        in_flight.done(&taken(&rx));
+        in_flight.send(&tx, Arc::clone(&other)).unwrap();
+        assert!(in_flight.send(&tx, Arc::clone(&newer)).is_err());
+        assert_eq!(in_flight.parked(7), None);
+        assert_eq!(in_flight.parked(9), Some(other.parked()));
+    }
+
+    #[test]
+    fn every_park_leaves_once_the_writer_is_done_whatever_the_queue_refused() {
+        // A writer as the scheduler's, against parks sent faster than it takes them, so the
+        // queue is often full and writes end between a send and its refusal. Each session parks
+        // twice and no more: a park left behind is not replaced by a later one of its session.
+        let dir = dir("drained");
+        let in_flight = ParksInFlight::default();
+        let (tx, rx) = std::sync::mpsc::sync_channel::<ParkTask>(1);
+        let writer = {
+            let in_flight = in_flight.clone();
+            std::thread::spawn(move || {
+                while let Ok(ParkTask::Write(job)) = rx.recv() {
+                    std::thread::yield_now();
+                    in_flight.done(&job);
+                }
+            })
+        };
+        let mut refused = 0;
+        for n in 0..20_000u64 {
+            if in_flight.send(&tx, single(&dir, n / 2, n as u8)).is_err() {
+                refused += 1;
+            }
+        }
+        drop(tx);
+        writer.join().unwrap();
+        assert!(refused > 0, "the queue never filled");
+        assert!(in_flight.0.lock().unwrap().is_empty(), "a park outlived its write ({refused} refused)");
+    }
 }
 
 pub struct Scheduler {
@@ -1516,6 +1718,7 @@ pub struct Scheduler {
     park_lossy: bool,
     trace_scope: crate::otlp::TraceScope,
     park_tx: Option<std::sync::mpsc::SyncSender<ParkTask>>,
+    parks_in_flight: ParksInFlight,
     ephemeral_parked: std::collections::HashSet<u64>,
     /// Prompt prefixes kept on disk (newest first) and the tokens each covers.
     prefixes: Vec<(PathBuf, Vec<u32>)>,
@@ -1600,9 +1803,11 @@ impl Scheduler {
                 };
                 let lossy_allowed = host.lossy_park_allowed();
                 let tick_shape = if host.round_granular() { ROUND_TICKS } else { NATIVE_TICKS };
+                let parks_in_flight = ParksInFlight::default();
                 let (park_tx, park_writer) = if opts.park_dir.is_some() && park_refused.is_none() {
                     let (tx, rx) = std::sync::mpsc::sync_channel::<ParkTask>(4);
                     let park_budget = opts.park_budget_bytes;
+                    let in_flight = parks_in_flight.clone();
                     let writer = std::thread::Builder::new()
                         .name("superfluid-park-writer".into())
                         .spawn(move || {
@@ -1623,29 +1828,13 @@ impl Scheduler {
                                         continue;
                                     }
                                 };
-                                let res = match &job.spaces {
-                                    Some(spaces) => park::write_v3(
-                                        &job.dir,
-                                        job.session,
-                                        job.covered,
-                                        job.digest,
-                                        spaces,
-                                    ),
-                                    None => park::write(
-                                        &job.dir,
-                                        job.session,
-                                        job.covered,
-                                        job.digest,
-                                        job.encoding,
-                                        &job.sealed,
-                                    ),
-                                };
-                                if let Err(e) = res {
+                                if let Err(e) = job.write() {
                                     eprintln!(
                                         "[superfluid] park write failed (session {}): {e}",
                                         job.session
                                     );
                                 }
+                                in_flight.done(&job);
                                 if park_budget > 0 {
                                     let freed = park::sweep(&job.dir, park_budget);
                                     if freed > 0 {
@@ -1686,6 +1875,7 @@ impl Scheduler {
                     park_lossy: opts.park_lossy && lossy_allowed,
                     trace_scope: opts.trace_scope.clone(),
                     park_tx,
+                    parks_in_flight,
                     park_writer,
                     ephemeral_parked: std::collections::HashSet::new(),
                     prefixes,
@@ -2858,7 +3048,8 @@ impl Scheduler {
         let Some(dir) = self.park_dir.clone() else {
             return (seed_handle, warm_prefix);
         };
-        let Some(p) = park::read(&dir, job.session) else {
+        // A park still on its way to disk is newer than any file the session has there.
+        let Some(p) = self.parks_in_flight.parked(job.session).or_else(|| park::read(&dir, job.session)) else {
             return self.resume_from_prefix(job, span, page, seed_handle, warm_prefix);
         };
         if p.multi_space {
@@ -3252,6 +3443,7 @@ impl Scheduler {
         if !self.ephemeral_parked.remove(&session) {
             return;
         }
+        self.parks_in_flight.forget(session);
         let Some(dir) = self.park_dir.clone() else {
             return;
         };
@@ -3398,12 +3590,10 @@ impl Scheduler {
             sealed,
             spaces: None,
         };
-        match self
-            .park_tx
-            .as_ref()
-            .expect("writer exists with park_dir")
-            .try_send(ParkTask::Write(Box::new(job)))
-        {
+        let sent = self
+            .parks_in_flight
+            .send(self.park_tx.as_ref().expect("writer exists with park_dir"), Arc::new(job));
+        match sent {
             Ok(()) => {
                 if self.lanes[i].job.extras.ephemeral {
                     self.ephemeral_parked.insert(session);
@@ -3540,12 +3730,10 @@ impl Scheduler {
             sealed: Vec::new(),
             spaces: Some(parked),
         };
-        match self
-            .park_tx
-            .as_ref()
-            .expect("writer exists with park_dir")
-            .try_send(ParkTask::Write(Box::new(job)))
-        {
+        let sent = self
+            .parks_in_flight
+            .send(self.park_tx.as_ref().expect("writer exists with park_dir"), Arc::new(job));
+        match sent {
             Ok(()) => {
                 if self.lanes[i].job.extras.ephemeral {
                     self.ephemeral_parked.insert(session);
