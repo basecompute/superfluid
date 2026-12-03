@@ -381,15 +381,17 @@ fn under_log_file_the_events_go_to_the_file() {
 const TOKEN: &str = "a fleet token";
 
 /// A fleet head in this process that serves `org/a` first, by id, and takes nodes that dial it;
-/// the registry it serves through, to serve another model first; and its daemon builder.
-fn fleet_head() -> (String, Arc<FleetManager>, Arc<ModelRegistry>, impl Fn() -> Arc<Daemon>) {
+/// the registry it serves through, to serve another model first; and its daemon builder. Its
+/// WALs go in a directory named for `tag`: tests run in parallel, and a directory one shared
+/// would be wiped by the other as it started.
+fn fleet_head(tag: &str) -> (String, Arc<FleetManager>, Arc<ModelRegistry>, impl Fn() -> Arc<Daemon>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap().to_string();
     let lease = Lease { duration_ms: 60_000, renew_by_ms: 40_000 };
     let manager = Arc::new(FleetManager::with_options(Vec::new(), PlacementPolicy::LoadAware, lease, 90, 0));
     let models = HeadModels::fixed(Arc::clone(&manager), vec!["org/a".into()]);
     models.know_ids(&["org/a".into(), "org/b".into()], &["org/a:q4".into(), "org/b:q4".into()]);
-    let dir = scratch("head");
+    let dir = scratch(&format!("head-{tag}"));
     let built = std::sync::atomic::AtomicU32::new(0);
     let daemon = move || {
         let wal = dir.join(format!("{}.wal", built.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
@@ -454,7 +456,7 @@ fn said(log: &Path, child: &mut Server, within: Duration, what: impl Fn(&str) ->
 
 #[test]
 fn a_following_node_keeps_one_stream_across_its_restart_to_the_heads_new_model() {
-    let (head, _manager, registry, daemon) = fleet_head();
+    let (head, _manager, registry, daemon) = fleet_head("follow");
     let relay = Relay::to(head);
     let home = scratch("follow");
     let log = home.join("stderr");
@@ -501,7 +503,7 @@ fn a_following_node_keeps_one_stream_across_its_restart_to_the_heads_new_model()
 
 #[test]
 fn a_node_the_head_removes_says_so_once_and_ends_with_exit_code_5() {
-    let (head, manager, _registry, _daemon) = fleet_head();
+    let (head, manager, _registry, _daemon) = fleet_head("removed");
     let home = scratch("removed");
     let log = home.join("stderr");
     let mut node = Server(
