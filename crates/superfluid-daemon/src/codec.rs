@@ -1438,7 +1438,7 @@ fn fixed_values(schema: &serde_json::Value, root: &serde_json::Value, depth: u32
     None
 }
 
-fn python_json(v: &serde_json::Value) -> String {
+pub(crate) fn python_json(v: &serde_json::Value) -> String {
     match v {
         serde_json::Value::Array(a) => format!("[{}]", a.iter().map(python_json).collect::<Vec<_>>().join(", ")),
         serde_json::Value::Object(o) => format!(
@@ -2728,6 +2728,13 @@ pub fn auto_codec(
 pub fn auto_codec_from_tokenizer(
     tok: std::sync::Arc<dyn superfluid_engine::Tokenizer>,
 ) -> (Box<dyn TextCodec + Send + Sync>, &'static str) {
+    // Qwen4 states its reasoning effort in a system turn, gives tool results a
+    // `tool` turn and keeps a tight think block on every assistant turn: the
+    // curated ChatML dialect would frame it as Qwen3.5, and its Jinja template is
+    // for compatibility only (no anti-injection), so it gets its own codec.
+    if let Ok(c) = crate::qwen4::Qwen4Codec::from_tokenizer(std::sync::Arc::clone(&tok)) {
+        return (Box::new(c), "qwen4");
+    }
     let tmpl = crate::template_codec::TemplateCodec::from_tokenizer(std::sync::Arc::clone(&tok)).ok();
     let curated = chatml_codec_from_tokenizer(std::sync::Arc::clone(&tok)).ok();
     if let Some(c) = curated {

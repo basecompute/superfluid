@@ -63,7 +63,7 @@ pub const SERVE: &[Group] = &[
             f("--max-batch", Some("<N>"), "8", "Concurrent decode lanes."),
             f("--max-tokens", Some("<N>"), "fill the context", "The generation cap for requests that set none."),
             f("--kv-bits", Some("<0|4|8|16|84>"), "0 (auto)", "KV cache precision, on runtimes that take it (basert)."),
-            f("--dialect", Some("<auto|chatml|atem|template|raw>"), "auto", "The chat codec."),
+            f("--dialect", Some("<auto|chatml|qwen4|atem|template|raw>"), "auto", "The chat codec."),
             f("--tool-call-parser", Some("<auto|json|atem|gemma|harmony|glm>"), "auto", "Override the tool-call format the dialect speaks."),
             f("--temperature", Some("<F>"), "model's", "Default temperature (0..2) for requests that set none."),
             f("--top-p", Some("<F>"), "model's", "Default nucleus truncation (0..1)."),

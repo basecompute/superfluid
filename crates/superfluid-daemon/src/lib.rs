@@ -14,6 +14,7 @@ pub mod completion_bucket;
 pub mod files;
 pub mod harmony;
 pub mod inkling;
+pub mod qwen4;
 pub mod keypolicy;
 pub mod launch;
 pub mod batches;
