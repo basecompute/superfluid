@@ -61,6 +61,19 @@ fn dt(segs: &mut Vec<Seg>, text: &str) {
     }
 }
 
+/// OpenAI's `reasoning_effort` names the protocol has no level for, as the
+/// level nearest them: `none` is no reasoning, `minimal` the least, `medium`
+/// rounds up as the template codec's ladders round it, `max` the most.
+fn openai_effort(s: &str) -> Option<&'static str> {
+    match s {
+        "none" => Some("off"),
+        "minimal" => Some("low"),
+        "medium" => Some("high"),
+        "max" => Some("xhigh"),
+        _ => None,
+    }
+}
+
 /// `(enable_thinking, reasoning_effort)` to the effort the prompt states, as
 /// the reference encoder's `THINKING_MAPPING`; `Err` names a conflict or an
 /// unknown value.
@@ -72,8 +85,8 @@ pub fn effective_effort(kwargs: &serde_json::Map<String, serde_json::Value>) -> 
     };
     let effort = match kwargs.get("reasoning_effort") {
         None | Some(serde_json::Value::Null) => None,
-        Some(serde_json::Value::String(s)) => match EFFORT_LEVELS.iter().find(|l| **l == s) {
-            Some(l) => Some(*l),
+        Some(serde_json::Value::String(s)) => match EFFORT_LEVELS.iter().find(|l| **l == s).copied().or_else(|| openai_effort(s)) {
+            Some(l) => Some(l),
             None => {
                 return Err(format!(
                     "unsupported reasoning_effort value: {s:?}, expected one of {}",
@@ -591,8 +604,20 @@ mod tests {
         assert_eq!(ok(serde_json::json!({"enable_thinking": false, "reasoning_effort": "off"})), Ok("off"));
         assert!(ok(serde_json::json!({"enable_thinking": false, "reasoning_effort": "low"})).is_err());
         assert!(ok(serde_json::json!({"enable_thinking": true, "reasoning_effort": "off"})).is_err());
-        assert!(ok(serde_json::json!({"reasoning_effort": "medium"})).is_err());
+        assert!(ok(serde_json::json!({"reasoning_effort": "extreme"})).is_err());
         assert!(ok(serde_json::json!({"enable_thinking": "yes"})).is_err());
+    }
+
+    #[test]
+    fn openai_effort_names_take_the_nearest_level() {
+        let ok = |v: serde_json::Value| effective_effort(&kw(v));
+        assert_eq!(ok(serde_json::json!({"reasoning_effort": "none"})), Ok("off"));
+        assert_eq!(ok(serde_json::json!({"reasoning_effort": "minimal"})), Ok("low"));
+        assert_eq!(ok(serde_json::json!({"reasoning_effort": "medium"})), Ok("high"));
+        assert_eq!(ok(serde_json::json!({"reasoning_effort": "max"})), Ok("xhigh"));
+        assert_eq!(ok(serde_json::json!({"enable_thinking": true, "reasoning_effort": "medium"})), Ok("high"));
+        assert_eq!(ok(serde_json::json!({"enable_thinking": false, "reasoning_effort": "none"})), Ok("off"));
+        assert!(ok(serde_json::json!({"enable_thinking": false, "reasoning_effort": "medium"})).is_err());
     }
 
     #[test]
