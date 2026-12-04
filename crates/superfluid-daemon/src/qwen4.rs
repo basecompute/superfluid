@@ -230,6 +230,7 @@ pub struct Qwen4Codec {
     think_close: u32,
     tool_open: u32,
     tool_close: u32,
+    im_end: u32,
     delims: Delims,
 }
 
@@ -258,11 +259,11 @@ impl Qwen4Codec {
                 _ => Err(Status::Unsupported),
             }
         };
-        for marker in [IM_START, IM_END] {
-            one(marker)?;
-        }
+        one(IM_START)?;
+        let im_end = one(IM_END)?;
         let delims = tool_delims().ok_or(Status::Unsupported)?;
         Ok(Qwen4Codec {
+            im_end,
             think_open: one(THINK_O)?,
             think_close: one(THINK_C)?,
             tool_open: one(TOOL_CALL_O)?,
@@ -412,6 +413,28 @@ impl Qwen4Codec {
             segs.extend(Self::opener_segs(effort));
         }
         Ok(segs)
+    }
+
+    /// The answer frame for a `response_format` schema: with reasoning on, the
+    /// generation starts inside `<think>`, so the reasoning runs free up to
+    /// `</think>` and the schema binds the answer after it; with effort `off`
+    /// the prompt closed the block and the schema binds from the first token.
+    fn answer_frame(&self, json_schema: &str, effort: &str) -> Option<String> {
+        if effort == "off" {
+            return None;
+        }
+        let schema: serde_json::Value = serde_json::from_str(json_schema).ok()?;
+        let reasoning = serde_json::json!({
+            "type": "tag",
+            "begin": "",
+            "content": { "type": "any_tokens", "exclude_tokens": [self.think_close, self.im_end] },
+            "end": { "type": "token", "token": self.think_close },
+        });
+        let answer = serde_json::json!({ "type": "json_schema", "json_schema": schema });
+        Some(
+            serde_json::json!({ "type": "structural_tag", "format": { "type": "sequence", "elements": [reasoning, answer] } })
+                .to_string(),
+        )
     }
 
     fn markers(&self) -> Vec<(u32, u32, u32)> {
@@ -565,6 +588,18 @@ impl TextCodec for Qwen4Codec {
 
     fn tool_call_delimiters(&self) -> Option<(String, String)> {
         Some((TOOL_CALL_O.to_string(), TOOL_CALL_C.to_string()))
+    }
+
+    fn response_format_tag(&self, json_schema: &str) -> Option<String> {
+        self.answer_frame(json_schema, "high")
+    }
+
+    fn response_format_tag_for(
+        &self,
+        json_schema: &str,
+        kwargs: &serde_json::Map<String, serde_json::Value>,
+    ) -> Option<String> {
+        self.answer_frame(json_schema, effective_effort(kwargs).ok()?)
     }
 
     fn call_grammar(&self, _tool_jsons: &[String]) -> Option<String> {

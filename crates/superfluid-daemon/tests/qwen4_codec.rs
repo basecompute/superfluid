@@ -155,3 +155,30 @@ fn the_template_dialect_renders_the_official_ids() {
         }
     }
 }
+
+/// A `response_format` schema binds the answer, not the reasoning: with
+/// thinking on the generation starts inside `<think>`, so the frame lets the
+/// reasoning run to `</think>` first; with effort `off` the plain schema binds.
+#[test]
+fn a_response_format_binds_the_answer_after_the_reasoning() {
+    let Some(dir) = tokenizer_dir() else {
+        eprintln!("SKIP: no Qwen4 tokenizer (SUPERFLUID_TEST_QWEN4_TOKENIZER)");
+        return;
+    };
+    let tok = Arc::new(superfluid_tokenizer_hf::HfTokenizer::load(&dir).expect("Qwen4 tokenizer"));
+    let (codec, _) = auto_codec_from_tokenizer(tok);
+    let schema = r#"{"type":"object","properties":{"a":{"type":"integer"}},"required":["a"]}"#;
+    let kw = |v: serde_json::Value| v.as_object().unwrap().clone();
+    let think_close = codec.encode("</think>")[0];
+    for on in [serde_json::json!({}), serde_json::json!({"reasoning_effort": "low"}), serde_json::json!({"reasoning_effort": "medium"})] {
+        let tag = codec.response_format_tag_for(schema, &kw(on.clone())).unwrap_or_else(|| panic!("{on}: a frame"));
+        let v: serde_json::Value = serde_json::from_str(&tag).unwrap();
+        let els = &v["format"]["elements"];
+        assert_eq!(els[0]["end"]["token"], think_close, "{on}: the reasoning ends at </think>");
+        assert_eq!(els[1]["type"], "json_schema", "{on}");
+        assert_eq!(els[1]["json_schema"]["required"][0], "a", "{on}");
+    }
+    for off in [serde_json::json!({"enable_thinking": false}), serde_json::json!({"reasoning_effort": "off"})] {
+        assert!(codec.response_format_tag_for(schema, &kw(off.clone())).is_none(), "{off}: the plain schema");
+    }
+}

@@ -360,6 +360,17 @@ pub trait TextCodec: Send {
         None
     }
 
+    /// `response_format_tag` for a request's template kwargs, for a dialect
+    /// whose generation prompt opens a reasoning block or not by them.
+    fn response_format_tag_for(
+        &self,
+        json_schema: &str,
+        kwargs: &serde_json::Map<String, serde_json::Value>,
+    ) -> Option<String> {
+        let _ = kwargs;
+        self.response_format_tag(json_schema)
+    }
+
     fn parse_tool_call(&self, raw: &str) -> Option<(String, String)> {
         self.parse_tool_call_with(raw, None)
     }
@@ -1978,6 +1989,13 @@ impl TextCodec for WithToolEnvelope {
     }
     fn response_format_tag(&self, json_schema: &str) -> Option<String> {
         self.inner.response_format_tag(json_schema)
+    }
+    fn response_format_tag_for(
+        &self,
+        json_schema: &str,
+        kwargs: &serde_json::Map<String, serde_json::Value>,
+    ) -> Option<String> {
+        self.inner.response_format_tag_for(json_schema, kwargs)
     }
     fn render_system_with_tools(
         &self,

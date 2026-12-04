@@ -2848,8 +2848,12 @@ impl Daemon {
         Ok(ev)
     }
 
-    pub fn response_format_tag(&self, json_schema: &str) -> Option<String> {
-        self.codec().response_format_tag(json_schema)
+    pub fn response_format_tag(
+        &self,
+        json_schema: &str,
+        kwargs: &serde_json::Map<String, serde_json::Value>,
+    ) -> Option<String> {
+        self.codec().response_format_tag_for(json_schema, kwargs)
     }
 
     pub fn tool_structural_tag(&self, tool_jsons: &[String], at_least_one: bool) -> Option<String> {
