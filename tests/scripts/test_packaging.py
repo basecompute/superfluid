@@ -391,12 +391,15 @@ class LauncherTest(Scratch):
     # it. It says "ready" once the sleep it waits on has a pid, so a signal that
     # follows finds $pid set, and the sleep ends with it: left behind, it would
     # outlive the test, and its output goes nowhere so it can never hold the
-    # launcher's pipes.
+    # launcher's pipes. A signal sent to the whole process group reaches the
+    # sleep too, which can then be gone before the trap's kill runs (under dash,
+    # about 1 run in 100, for INT and TERM alike): that kill has nothing to end,
+    # and says nothing, since the callers check stderr.
     def waiting_stand_in(self, script: Path, log: Path) -> None:
         script.write_text(
             "#!/bin/sh\n"
-            f'trap \'echo INT >> "{log}"; kill $pid; exit 130\' INT\n'
-            f'trap \'echo TERM >> "{log}"; kill $pid; exit 143\' TERM\n'
+            f'trap \'echo INT >> "{log}"; kill $pid 2> /dev/null; exit 130\' INT\n'
+            f'trap \'echo TERM >> "{log}"; kill $pid 2> /dev/null; exit 143\' TERM\n'
             "sleep 30 > /dev/null 2>&1 & pid=$!\n"
             "echo ready\n"
             "wait $pid\n"
