@@ -375,7 +375,7 @@ pub(crate) fn grammar_handle_for(
         }
         None => Ok(None),
         Some(s) => {
-            if let Some(tag) = daemon.response_format_tag(&s) {
+            if let Some(tag) = daemon.response_format_tag(&s, &req.template_kwargs()) {
                 return match daemon.grammar_create_structural(&tag) {
                     Ok(h) if h != 0 => Ok(Some(h)),
                     _ => Err(DaemonError::Constraint(

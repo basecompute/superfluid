@@ -360,6 +360,17 @@ pub trait TextCodec: Send {
         None
     }
 
+    /// `response_format_tag` for a request's template kwargs, for a dialect
+    /// whose generation prompt opens a reasoning block or not by them.
+    fn response_format_tag_for(
+        &self,
+        json_schema: &str,
+        kwargs: &serde_json::Map<String, serde_json::Value>,
+    ) -> Option<String> {
+        let _ = kwargs;
+        self.response_format_tag(json_schema)
+    }
+
     fn parse_tool_call(&self, raw: &str) -> Option<(String, String)> {
         self.parse_tool_call_with(raw, None)
     }
@@ -954,6 +965,49 @@ impl Delims {
         declared_value(raw, prop, root, StringUnion::Verbatim)
     }
 
+    /// Whether `value` hands this argument's text back as it stands, whatever it reads: the
+    /// tool declares it a string, alone or in a union. Only then can it stream before its close.
+    fn verbatim(&self, name: &str, key: &str, schemas: Option<&ToolSchemas>) -> bool {
+        let Some(prop) = schemas.and_then(|s| s.property(name, key)) else {
+            return false;
+        };
+        let root = schemas.and_then(|s| s.params(name)).unwrap_or(&serde_json::Value::Null);
+        schema_types(prop, root).contains(&"string")
+    }
+
+    /// The argument still being written past `cursor` (where `closed_args` stopped), when its
+    /// text can stream as it stands: its key, and where its value starts.
+    pub(crate) fn open_string_arg(
+        &self,
+        raw: &str,
+        cursor: usize,
+        schemas: Option<&ToolSchemas>,
+    ) -> Option<(String, usize)> {
+        if self.val_close.is_empty() {
+            return None;
+        }
+        let name = self.peek_name(raw)?;
+        let ks = cursor + raw[cursor..].find(&self.key_open)? + self.key_open.len();
+        let ke = raw[ks..].find(&self.key_close)?;
+        let key = raw[ks..ks + ke].trim().to_string();
+        let vs = ks + ke + self.key_close.len();
+        (!key.is_empty() && self.verbatim(&name, &key, schemas)).then_some((key, vs))
+    }
+
+    /// How much of an open value's text is settled, `rest` being what follows the text already
+    /// read: up to its close once that has arrived (true), else all but a tail that could be
+    /// the start of the close.
+    pub(crate) fn settled_value(&self, rest: &str) -> (usize, bool) {
+        if let Some(i) = rest.find(&self.val_close) {
+            return (i, true);
+        }
+        let hold = (1..self.val_close.len())
+            .rev()
+            .find(|&h| self.val_close.is_char_boundary(h) && rest.ends_with(&self.val_close[..h]))
+            .unwrap_or(0);
+        (rest.len() - hold, false)
+    }
+
     pub(crate) fn parse(&self, raw: &str, schemas: Option<&ToolSchemas>) -> Option<(String, String)> {
         let i = raw.find(&self.name_open)?;
         let j = i + self.name_open.len();
@@ -1438,7 +1492,7 @@ fn fixed_values(schema: &serde_json::Value, root: &serde_json::Value, depth: u32
     None
 }
 
-fn python_json(v: &serde_json::Value) -> String {
+pub(crate) fn python_json(v: &serde_json::Value) -> String {
     match v {
         serde_json::Value::Array(a) => format!("[{}]", a.iter().map(python_json).collect::<Vec<_>>().join(", ")),
         serde_json::Value::Object(o) => format!(
@@ -1978,6 +2032,13 @@ impl TextCodec for WithToolEnvelope {
     }
     fn response_format_tag(&self, json_schema: &str) -> Option<String> {
         self.inner.response_format_tag(json_schema)
+    }
+    fn response_format_tag_for(
+        &self,
+        json_schema: &str,
+        kwargs: &serde_json::Map<String, serde_json::Value>,
+    ) -> Option<String> {
+        self.inner.response_format_tag_for(json_schema, kwargs)
     }
     fn render_system_with_tools(
         &self,
@@ -2728,6 +2789,13 @@ pub fn auto_codec(
 pub fn auto_codec_from_tokenizer(
     tok: std::sync::Arc<dyn superfluid_engine::Tokenizer>,
 ) -> (Box<dyn TextCodec + Send + Sync>, &'static str) {
+    // Qwen4 states its reasoning effort in a system turn, gives tool results a
+    // `tool` turn and keeps a tight think block on every assistant turn: the
+    // curated ChatML dialect would frame it as Qwen3.5, and its Jinja template is
+    // for compatibility only (no anti-injection), so it gets its own codec.
+    if let Ok(c) = crate::qwen4::Qwen4Codec::from_tokenizer(std::sync::Arc::clone(&tok)) {
+        return (Box::new(c), "qwen4");
+    }
     let tmpl = crate::template_codec::TemplateCodec::from_tokenizer(std::sync::Arc::clone(&tok)).ok();
     let curated = chatml_codec_from_tokenizer(std::sync::Arc::clone(&tok)).ok();
     if let Some(c) = curated {
@@ -4659,6 +4727,41 @@ mod learned_tool_wire_tests {
         );
         let mut cursor = None;
         assert_eq!(d.closed_args(raw, &mut cursor, None)[0].1, serde_json::json!(8080));
+    }
+
+    #[test]
+    fn an_open_string_argument_is_the_text_its_close_will_give() {
+        let d = qwen_delims();
+        let s = super::ToolSchemas::from_values(&[serde_json::json!({"name": "f", "parameters": {"properties": {
+            "text": {"type": "string"},
+            "either": {"anyOf": [{"type": "string"}, {"type": "integer"}]},
+            "n": {"type": "integer"}
+        }}})]);
+        // What streams before the close has to be what the close types: a declared string reads
+        // back as written, whatever it says.
+        for raw in ["8080", "true", " {\"k\": 1} ", "\n  indented\n", ""] {
+            for key in ["text", "either"] {
+                assert_eq!(d.value("f", key, raw, Some(&s)), serde_json::json!(raw), "{key} {raw:?}");
+                assert!(d.verbatim("f", key, Some(&s)));
+            }
+        }
+        assert!(!d.verbatim("f", "n", Some(&s)) && !d.verbatim("f", "undeclared", Some(&s)) && !d.verbatim("f", "text", None));
+
+        let head = "<function=f>\n<parameter=n>\n1\n</parameter>\n";
+        let raw = format!("{head}<parameter=text>\nso far");
+        let mut cursor = None;
+        assert_eq!(d.closed_args(&raw, &mut cursor, Some(&s)).len(), 1);
+        let at = cursor.expect("past the closed argument");
+        let (key, vs) = d.open_string_arg(&raw, at, Some(&s)).expect("the string still open");
+        assert_eq!((key.as_str(), &raw[vs..]), ("text", "so far"));
+        assert_eq!(d.open_string_arg(&raw, at, None), None, "untyped: known only once closed");
+        assert_eq!(d.open_string_arg(&format!("{head}<parameter=n>\n2"), at, Some(&s)), None);
+        assert_eq!(d.open_string_arg(&format!("{head}<parameter=te"), at, Some(&s)), None, "the key is still open");
+
+        assert_eq!(d.settled_value("abc"), (3, false));
+        assert_eq!(d.settled_value("abc\n</par"), (3, false), "a tail that may be the close is held");
+        assert_eq!(d.settled_value("abc\n</parameter>\n<x"), (3, true));
+        assert_eq!(d.settled_value("caf\u{e9}\n"), ("caf\u{e9}".len(), false));
     }
 
     #[cfg(feature = "basert")]
