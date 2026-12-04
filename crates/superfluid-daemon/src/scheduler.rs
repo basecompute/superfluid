@@ -903,7 +903,14 @@ impl PrefillBudget {
         PrefillBudget { left: budget, tail_capped: false, held_below: None }
     }
 
+    /// Past the first completion, a prompt that fits in half again what is
+    /// left goes whole: cut, its rest is one more engine forward next tick,
+    /// and a forward's fixed cost (every expert's weights read once: ~45 ms
+    /// on Qwen4-35B-A3B, M5 Ultra) outweighs the wait it adds to the tick.
     fn offer(&self, want: u64) -> u64 {
+        if self.tail_capped && want <= self.left + self.left / 2 {
+            return want;
+        }
         want.min(self.left)
     }
 
@@ -1179,6 +1186,14 @@ mod prefill_order_tests {
         let g = grants(4096, &[1000, 300, 200, 4000]);
         assert_eq!(g, vec![1000, 300, 200, 500]);
         assert_eq!(grants(4096, &[3000, 3000]), vec![3000, 1096]);
+    }
+
+    #[test]
+    fn the_tail_takes_a_prompt_whole_when_it_fits_in_half_again() {
+        assert_eq!(grants(4096, &[709, 995, 1008]), vec![709, 995, 0], "the next 1k prompt finishes in this tick");
+        assert_eq!(grants(4096, &[1000, 1500]), vec![1000, 1500]);
+        assert_eq!(grants(4096, &[1000, 1501]), vec![1000, 1000], "past half again: cut as before");
+        assert_eq!(grants(1024, &[900, 200]), vec![900, 124], "within the budget's rest the cap stands");
     }
 
     #[test]
