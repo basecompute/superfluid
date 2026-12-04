@@ -104,7 +104,7 @@ With no `--runtime`, a model id goes to `llamacpp` when its repo name contains `
 | `--max-batch <N>` | 8 | Concurrent decode lanes. Alias `--max-batch-size`. |
 | `--max-tokens <N>` | fill the context | Generation cap for requests that set none. |
 | `--kv-bits <N>` | 0 (auto) | KV cache type: 4 (q4_0), 8 (q8_0), 16 (f16) or 84 (K q8_0 / V q4_0). `basert` only. |
-| `--dialect <name>` | `auto` | Chat codec: `auto`, `chatml`, `template`, `atem` or `raw`. See [Chat templates](../features/chat_templates.md). |
+| `--dialect <name>` | `auto` | Chat codec: `auto`, `chatml`, `qwen4`, `template`, `atem` or `raw`. See [Chat templates](../features/chat_templates.md). |
 | `--tool-call-parser <name>` | `auto` | Override the tool-call format: `json`, `atem`, `gemma`, `harmony` or `glm`; must agree with the template. |
 | `--temperature <F>` | model default | Default temperature, 0-2. |
 | `--top-p <F>` | model default | Default nucleus truncation, 0-1. |

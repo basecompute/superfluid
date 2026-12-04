@@ -18,8 +18,9 @@ Superfluid renders conversations with the model's own chat template and splits t
 
 | dialect | what it is |
 |---|---|
-| `auto` (default) | `chatml` if it fits the model, else `template`, else `raw` |
+| `auto` (default) | `qwen4` for a Qwen4 template, else `chatml` if it fits the model, else `template`, else `raw` |
 | `chatml` | a curated ChatML codec, used only when the vocabulary has the ChatML markers and the model's own template frames turns the same way |
+| `qwen4` | Qwen4's protocol, as its reference encoder `encoding_qwen4.py` renders it: the reasoning effort as a system turn (`off`, `low`, `high`, `xhigh`), tools in the first system turn, `<function=...>` tool calls, tool results as `tool` turns. Picked by `auto` when the template states the effort turn and the tool turn |
 | `template` | the model's own Jinja template, rendered by the daemon |
 | `atem` | the ATEM dialect, for vocabularies with ATEM markers |
 | `raw` | no chat scaffold; chat routes refuse (session API only) |
