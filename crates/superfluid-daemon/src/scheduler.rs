@@ -91,8 +91,13 @@ const MAX_LONE_PREFILL_TICK_SECS: f64 = 16.0;
 /// the tick in flight, so this bounds its time to first token.
 const OPEN_PREFILL_TICK_SECS: f64 = 0.5;
 /// And in tokens, whatever the learned rate says: an engine that returns
-/// before its GPU work ends makes an early tick look all but free.
-const OPEN_PREFILL_TICK_MAX: u32 = 1024;
+/// before its GPU work ends makes an early tick look all but free. One
+/// engine-sized chunk (4096 rows on an M5): at 1024, a fast model's
+/// newcomers prefilled ~1k tokens a tick whatever the half second allowed
+/// (Qwen4-35B-A3B on an M5 Ultra, ~9.5k tok/s; served 2 / 4 x 1k-token
+/// requests: 218 -> 233 / 332 -> 351 tok/s aggregate, time to first token
+/// 0.29 -> 0.23 / 0.54 -> 0.47 s).
+const OPEN_PREFILL_TICK_MAX: u32 = 4096;
 
 /// The open tick's target on an engine that ends a tick at its next step when a
 /// preempting request arrives.
@@ -1069,11 +1074,12 @@ mod prefill_order_tests {
     fn an_open_tick_prefills_whole_chunks_for_about_half_a_second() {
         use super::open_prefill_tick_cap;
         assert_eq!(open_prefill_tick_cap(1.0 / 1200.0, super::OPEN_PREFILL_TICK_SECS), 512, "600 tokens round down to one chunk");
-        assert_eq!(open_prefill_tick_cap(1.0 / 5000.0, super::OPEN_PREFILL_TICK_SECS), 1024, "2500 tokens, at most two chunks");
+        assert_eq!(open_prefill_tick_cap(1.0 / 5000.0, super::OPEN_PREFILL_TICK_SECS), 2048, "2500 tokens round down to four chunks");
+        assert_eq!(open_prefill_tick_cap(1.0 / 9500.0, super::OPEN_PREFILL_TICK_SECS), 4096, "a 35B-A3B on an M5 Ultra: 4750 tokens, one engine chunk");
         assert_eq!(open_prefill_tick_cap(1.0, super::OPEN_PREFILL_TICK_SECS), 128, "never below one step");
         assert_eq!(open_prefill_tick_cap(1.0 / 330.0, super::OPEN_PREFILL_TICK_SECS), 128, "a 27B: 165 tokens round down to one step");
         assert_eq!(open_prefill_tick_cap(1.0 / 700.0, super::OPEN_PREFILL_TICK_SECS), 256, "350 tokens, two steps");
-        assert_eq!(open_prefill_tick_cap(1e-6, super::OPEN_PREFILL_TICK_SECS), 1024, "never above two chunks, whatever an early tick suggests");
+        assert_eq!(open_prefill_tick_cap(1e-6, super::OPEN_PREFILL_TICK_SECS), 4096, "never above an engine chunk, whatever an early tick suggests");
         assert_eq!(
             open_prefill_tick_cap(1.0 / 330.0, super::OPEN_PREFILL_TICK_SECS_YIELDING),
             512,
