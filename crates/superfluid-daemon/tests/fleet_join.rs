@@ -120,6 +120,46 @@ fn a_node_dials_once_per_lane_and_serves_that_many_at_once() {
     }
 }
 
+/// One of a joined node's links is lost while the head is not reading it (the lane dials again
+/// in a moment): a session placed meanwhile goes to the node's other lane. The head used to
+/// find the dead link in the slot it tried first, take the whole node for gone ("left; waiting
+/// for it to join again") and close the lane that was still up.
+#[test]
+fn a_session_is_placed_on_a_joined_nodes_other_lane_when_one_link_is_lost() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let head_addr = listener.local_addr().unwrap().to_string();
+    let lease = Lease { duration_ms: 60_000, renew_by_ms: 40_000 };
+    let manager = Arc::new(FleetManager::with_options(Vec::new(), PlacementPolicy::LoadAware, lease, 90, 1));
+    let m = Arc::clone(&manager);
+    let models = HeadModels::fixed(Arc::clone(&m), vec!["mock".into()]);
+    std::thread::spawn(move || accept_nodes(listener, m, TOKEN.to_vec(), models));
+
+    let node = NodeAgent::new(Arc::new(mock_daemon()), "box-l", "mock").with_max_lanes(2).with_auth(TOKEN.to_vec());
+    // One lane at a time, so the first is in the slot a placement tries first.
+    let dial = |lanes: usize| {
+        let link = TcpStream::connect(&head_addr).unwrap();
+        let its_link = link.try_clone().unwrap();
+        let mut conn = node.connection();
+        let served = std::thread::spawn(move || {
+            let ep = Endpoint::from_tcp_secure(link, TOKEN, Role::Responder, Duration::from_secs(5)).unwrap();
+            let _ = conn.serve(ep);
+        });
+        wait_for("the lane joined", || manager.load().len() == 1 && manager.status()[0].up && manager.connections(0) == lanes);
+        (its_link, served)
+    };
+    let (first, first_served) = dial(1);
+    let (_second, _second_served) = dial(2);
+    first.shutdown(std::net::Shutdown::Both).unwrap();
+    first_served.join().unwrap();
+
+    let params = GenParams::default();
+    let prompt: Vec<u32> = (400..424).collect();
+    manager.place(1, params, 0, "chatml", "mock", &prompt, 8).expect("placed on the lane still up");
+    let (local, _) = mock_daemon().generate_tokens(prompt, params, 8, 0).unwrap();
+    assert_eq!(manager.generate(1, 8, 60_000).expect("generated").tokens, local);
+    manager.finish(1);
+}
+
 #[test]
 fn a_joined_node_keeps_a_connection_for_short_calls_when_its_head_asks() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -317,8 +357,11 @@ fn a_leave_is_not_held_up_by_a_lane_stuck_sending() {
         .with_auth(TOKEN.to_vec())
         .with_tokenizer_of(Arc::new(Wide));
     let mut conn = node.connection();
+    // The node's own end of its link, kept to cut it as a node's drain does (`Links::stop`).
+    let link = TcpStream::connect(proxy_at).unwrap();
+    let its_link = link.try_clone().unwrap();
     let served = std::thread::spawn(move || {
-        let ep = Endpoint::from_tcp_secure(TcpStream::connect(proxy_at).unwrap(), TOKEN, Role::Responder, Duration::from_secs(5)).unwrap();
+        let ep = Endpoint::from_tcp_secure(link, TOKEN, Role::Responder, Duration::from_secs(5)).unwrap();
         let _ = conn.serve(ep);
     });
     let from_node = proxy.accept().unwrap().0;
@@ -356,7 +399,11 @@ fn a_leave_is_not_held_up_by_a_lane_stuck_sending() {
         let _ = left_tx.send(());
     });
     let returned = left.recv_timeout(Duration::from_secs(5)).is_ok();
-    // Unstick the lane whatever happened, so the test ends.
+    // Unstick the lane whatever happened, so the test ends: by its own end of the link, which
+    // fails the send it is blocked in. Closing the far end does not on Linux, where a peer
+    // that shut down resets the link only when more data reaches it, and none does while its
+    // receive window is shut; the lane then stayed in its send and this test never ended.
+    let _ = its_link.shutdown(std::net::Shutdown::Both);
     let _ = from_node.shutdown(std::net::Shutdown::Both);
     let _ = to_head.shutdown(std::net::Shutdown::Both);
     assert!(returned, "the leave waited on a lane stuck sending to the head");
