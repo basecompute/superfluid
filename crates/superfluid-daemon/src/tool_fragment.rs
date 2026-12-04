@@ -5,6 +5,8 @@ use crate::codec::Delims;
 #[derive(Clone)]
 pub enum ToolFragmentMode {
     Json,
+    /// A `<function=name>` / `<parameter=key>` body: an argument the tool declares a string
+    /// streams as it is written, any other argument once it is closed.
     Delimited(Delims),
     /// Gemma 4's `call:name{key:value,...}` body: a `<|"|>`-quoted string argument streams as it
     /// is written, any other argument once it is closed.
@@ -35,6 +37,16 @@ pub struct ToolCallStream {
     members: Vec<(String, serde_json::Value)>,
     schemas: Option<std::sync::Arc<crate::codec::ToolSchemas>>,
     gemma: GemmaScan,
+    /// The delimited wire's string argument still being written.
+    open_param: Option<OpenParam>,
+}
+
+/// A delimited string argument whose close has not arrived: its key, the text sent of it, and the
+/// byte offset in the body of its first text not yet sent.
+struct OpenParam {
+    key: String,
+    streamed: String,
+    at: usize,
 }
 
 /// Where the Gemma scan stands: the byte offset in the body of the first argument text not yet
@@ -64,6 +76,7 @@ impl ToolCallStream {
             members: Vec::new(),
             schemas: None,
             gemma: GemmaScan::default(),
+            open_param: None,
         }
     }
 
@@ -128,7 +141,8 @@ impl ToolCallStream {
                         Ok(serde_json::Value::Object(m)) => m,
                         _ => serde_json::Map::new(),
                     };
-                    if let Some((key, streamed)) = self.gemma.open_string.take() {
+                    let open = self.gemma.open_string.take().or_else(|| self.open_param.take().map(|p| (p.key, p.streamed)));
+                    if let Some((key, streamed)) = open {
                         // The parse ends a string the body cut off at the body's end, so its
                         // value holds the text streamed so far and any held-back tail.
                         let rest = match parsed.get(&key) {
@@ -242,18 +256,67 @@ impl ToolCallStream {
                 None => return,
             }
         }
-        let mut cursor = self.arg_cursor;
-        let closed = d.closed_args(&self.body, &mut cursor, self.schemas.as_deref());
-        self.arg_cursor = cursor;
-        for (key, value) in closed {
-            if self.sent_key(&key) {
+        loop {
+            if self.open_param.is_some() {
+                if !self.stream_param(d, out) {
+                    return;
+                }
                 continue;
             }
-            let sep = if self.members.is_empty() { "{" } else { "," };
-            let fragment = format!("{sep}{}:{}", serde_json::Value::String(key.clone()), value);
-            self.members.push((key, value));
-            self.emit(out, fragment);
+            let mut cursor = self.arg_cursor;
+            let closed = d.closed_args(&self.body, &mut cursor, self.schemas.as_deref());
+            self.arg_cursor = cursor;
+            for (key, value) in closed {
+                if self.sent_key(&key) {
+                    continue;
+                }
+                let sep = if self.members.is_empty() { "{" } else { "," };
+                let fragment = format!("{sep}{}:{}", serde_json::Value::String(key.clone()), value);
+                self.members.push((key, value));
+                self.emit(out, fragment);
+            }
+            // The argument still open: one declared a string is its text as written, so that
+            // text goes out as it arrives. Any other is typed from its whole value, and a
+            // repeated key is settled by the parse: both wait for their close.
+            let Some(cursor) = self.arg_cursor else { return };
+            match d.open_string_arg(&self.body, cursor, self.schemas.as_deref()) {
+                Some((key, at)) if !self.sent_key(&key) => {
+                    let sep = if self.members.is_empty() { "{" } else { "," };
+                    let fragment = format!("{sep}{}:\"", serde_json::Value::String(key.clone()));
+                    // Its value is set as the string closes.
+                    self.members.push((key.clone(), serde_json::Value::Null));
+                    self.emit(out, fragment);
+                    self.open_param = Some(OpenParam { key, streamed: String::new(), at });
+                }
+                _ => return,
+            }
         }
+    }
+
+    /// Streams the open string argument's new text; true once its close has arrived. A tail that
+    /// could be the start of the close is held back for the next feed, and so is trailing
+    /// whitespace: a parse that trims the end of a body cut off there drops it.
+    fn stream_param(&mut self, d: &Delims, out: &mut Vec<ToolDelta>) -> bool {
+        let Some(p) = self.open_param.as_mut() else { return true };
+        let rest = &self.body[p.at..];
+        let (settled, closed) = d.settled_value(rest);
+        let text = if closed { &rest[..settled] } else { rest[..settled].trim_end() };
+        let text = text.to_string();
+        p.at += text.len();
+        p.streamed.push_str(&text);
+        let mut fragment = json_string_body(&text);
+        if closed {
+            fragment.push('"');
+            if let Some(p) = self.open_param.take() {
+                // Where `closed_args` leaves it: at the close, before the next key.
+                self.arg_cursor = Some(p.at);
+                if let Some(last) = self.members.last_mut() {
+                    last.1 = serde_json::Value::String(p.streamed);
+                }
+            }
+        }
+        self.emit(out, fragment);
+        closed
     }
 
     fn step_gemma(&mut self, out: &mut Vec<ToolDelta>) {
@@ -696,6 +759,136 @@ mod tests {
             "the value only the final parse recovered is handed over at the close"
         );
         assert!(serde_json::from_str::<serde_json::Value>(&args).is_ok());
+    }
+
+    fn write_schemas() -> Option<std::sync::Arc<crate::codec::ToolSchemas>> {
+        crate::codec::ToolSchemas::of_values(&[serde_json::json!({
+            "type": "function",
+            "function": {"name": "write", "parameters": {"type": "object", "properties": {
+                "path": {"type": "string"},
+                "content": {"type": "string"},
+                "mode": {"type": "integer"},
+                "note": {"type": ["string", "null"]}
+            }}}
+        })])
+    }
+
+    fn sent(deltas: Vec<ToolDelta>) -> String {
+        deltas.into_iter().map(|d| d.arguments).collect()
+    }
+
+    #[test]
+    fn delimited_streams_a_string_argument_as_it_is_written() {
+        let mut s = ToolCallStream::new(qwen_wire()).with_schemas(write_schemas());
+        let d = s.feed("<function=write>\n<parameter=path>\na.py\n</parameter>\n<parameter=content>\nimport os");
+        assert!(d[0].opening && d[0].name == "write");
+        let mut args = sent(d);
+        assert_eq!(args, "{\"path\":\"a.py\",\"content\":\"import os", "the open string's text is out");
+        // A tail that could be the start of the close is held until the next text settles it.
+        let step = sent(s.feed("\nprint(\"hi\")\n</para"));
+        assert_eq!(step, "\\nprint(\\\"hi\\\")");
+        args.push_str(&step);
+        let step = sent(s.feed("meter>\n<parameter=mode>\n420\n</parameter>\n</function>"));
+        assert_eq!(step, "\",\"mode\":420", "the close ends the string; the next argument follows");
+        args.push_str(&step);
+        args.push_str(&sent(s.finish("{\"path\":\"a.py\",\"content\":\"import os\\nprint(\\\"hi\\\")\",\"mode\":420}")));
+        assert_eq!(args, "{\"path\":\"a.py\",\"content\":\"import os\\nprint(\\\"hi\\\")\",\"mode\":420}");
+    }
+
+    #[test]
+    fn delimited_releases_text_that_only_began_like_the_close() {
+        let mut s = ToolCallStream::new(qwen_wire()).with_schemas(write_schemas());
+        let mut args = sent(s.feed("<function=write>\n<parameter=content>\nx\n</param"));
+        assert_eq!(args, "{\"content\":\"x");
+        args.push_str(&sent(s.feed("s> is not the end\n</parameter>\n</function>")));
+        assert_eq!(args, "{\"content\":\"x\\n</params> is not the end\"");
+    }
+
+    #[test]
+    fn delimited_streams_only_an_argument_declared_a_string() {
+        // Declared an integer, or not declared: its type is known only from the whole value.
+        let mut s = ToolCallStream::new(qwen_wire()).with_schemas(write_schemas());
+        assert_eq!(sent(s.feed("<function=write>\n<parameter=mode>\n42")), "");
+        assert_eq!(sent(s.feed("0\n</parameter>\n<parameter=other>\ntext so far")), "{\"mode\":420");
+        let mut blind = ToolCallStream::new(qwen_wire());
+        assert_eq!(sent(blind.feed("<function=write>\n<parameter=content>\nimport os")), "");
+        // A union that admits a string is a string on this wire, whatever it reads.
+        let mut u = ToolCallStream::new(qwen_wire()).with_schemas(write_schemas());
+        assert_eq!(sent(u.feed("<function=write>\n<parameter=note>\nnull and more")), "{\"note\":\"null and more");
+    }
+
+    #[test]
+    fn delimited_ends_a_string_the_call_cut_off() {
+        let mut s = ToolCallStream::new(qwen_wire()).with_schemas(write_schemas());
+        let mut args = sent(s.feed("<function=write>\n<parameter=content>\nline one\n  "));
+        assert_eq!(args, "{\"content\":\"line one", "trailing whitespace waits for what follows it");
+        // The call closed without the parameter's own close: the parse keeps the text to the end.
+        args.push_str(&sent(s.finish("{\"content\":\"line one\\n  \"}")));
+        assert_eq!(args, "{\"content\":\"line one\\n  \"}");
+        // A parse that trimmed the tail still ends the string where it stood.
+        let mut t = ToolCallStream::new(qwen_wire()).with_schemas(write_schemas());
+        let mut args = sent(t.feed("<function=write>\n<parameter=content>\nline one\n  "));
+        args.push_str(&sent(t.finish("{\"content\":\"line one\"}")));
+        assert_eq!(args, "{\"content\":\"line one\"}");
+    }
+
+    /// Feeds `body` in `step`-byte chunks (on char boundaries), finishes with the wire's own
+    /// parse, and checks the fragments reassemble to that parse. Returns the longest arguments
+    /// fragment one feed sent.
+    fn drive_delimited(body: &str, step: usize) -> usize {
+        let ToolFragmentMode::Delimited(d) = qwen_wire() else { unreachable!() };
+        let schemas = write_schemas();
+        let (_, parsed) = d.parse(body, schemas.as_deref()).expect("the wire parses it");
+        let mut s = ToolCallStream::new(qwen_wire()).with_schemas(schemas);
+        let (mut opened, mut args, mut longest) = (0, String::new(), 0);
+        let mut i = 0;
+        while i < body.len() {
+            let mut j = (i + step).min(body.len());
+            while !body.is_char_boundary(j) {
+                j += 1;
+            }
+            let before = args.len();
+            for d in s.feed(&body[i..j]) {
+                opened += usize::from(d.opening);
+                args.push_str(&d.arguments);
+            }
+            longest = longest.max(args.len() - before);
+            i = j;
+        }
+        args.push_str(&sent(s.finish(&parsed)));
+        assert_eq!(opened, 1, "one call announced: {body}");
+        let got: serde_json::Value =
+            serde_json::from_str(&args).unwrap_or_else(|e| panic!("step {step}: fragments are not JSON ({e}): {args}"));
+        let want: serde_json::Value = serde_json::from_str(&parsed).unwrap();
+        assert_eq!(got, want, "step {step}: {body}");
+        longest
+    }
+
+    const DELIMITED_CALLS: &[&str] = &[
+        "<function=write>\n<parameter=path>\nnotes/tea.md\n</parameter>\n<parameter=content>\n# Tea\n\nFirst \"brewed\" in China\\, <b>then</b> everywhere: 100%\n</parameter>\n</function>",
+        "<function=write>\n<parameter=content>\n\n    indented\n\n</parameter>\n<parameter=mode>\n420\n</parameter>\n</function>",
+        "<function=write>\n<parameter=content>\n<parameter=x>\n</param\n</parameter\n</parameter>\n</function>",
+        "<function=write>\n<parameter=content>\ncaf\u{e9} \u{1f375}\t\u{1}\n</parameter>\n<parameter=note>\n8080\n</parameter>\n</function>",
+        "<function=write>\n<parameter=content>\n\n</parameter>\n<parameter=path>\n \n</parameter>\n</function>",
+        "<function=write>\n<parameter=path>\nwrong.md\n</parameter>\n<parameter=path>\ncorrect.md\n</parameter>\n<parameter=content>\nhello\n</parameter>\n</function>",
+        "<function=write>\n<parameter=mode>\n1\n</parameter>\n<parameter=content>\na\n</parameter>\n<parameter=mode>\n2\n</parameter>\n</function>",
+        "<function=write>\n<parameter=content>\ncut off before its close  \n",
+        "<function=write>\n<parameter=path>\na\n</parameter>\n<parameter=content>\nno newline before the close</parameter>\n</function>",
+        "<function=write>\n</function>",
+        "\n<function=write>\n<parameter=undeclared>\n{\"k\": [1, 2]}\n</parameter>\n</function>\n",
+    ];
+
+    #[test]
+    fn delimited_reassembles_to_the_wire_parse_at_every_chunking() {
+        for body in DELIMITED_CALLS {
+            for step in [1, 2, 3, 5, 7, 13, 64, 10_000] {
+                drive_delimited(body, step);
+            }
+        }
+        // Fed a few bytes at a time, a long string goes out a few bytes at a time: no feed sends
+        // more than the text it brought, the tail held before it and the next key's opener.
+        let longest = drive_delimited(DELIMITED_CALLS[0], 5);
+        assert!(longest <= 40, "one feed sent {longest} bytes of arguments");
     }
 
     #[test]
