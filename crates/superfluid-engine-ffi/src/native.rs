@@ -71,6 +71,24 @@ fn with_engine_penalties(record: String) -> String {
     v.to_string()
 }
 
+/// The record with `limits.prefill_chunk`, the rows the engine prefills in one forward (its scratch's chunk), where
+/// the engine states none: a scheduler hands a lone prompt one whole chunk a tick (a forward's fixed cost, every
+/// expert's weights read once on a routed-MoE model, is paid per chunk). A record that is not a JSON object, or a
+/// chunk of 0, is kept as it is.
+fn with_prefill_chunk(record: String, chunk: i32) -> String {
+    let Ok(mut v) = serde_json::from_str::<serde_json::Value>(&record) else {
+        return record;
+    };
+    if chunk <= 0 || !v.is_object() || !v["limits"]["prefill_chunk"].is_null() {
+        return record;
+    }
+    if !v["limits"].is_object() {
+        v["limits"] = serde_json::json!({});
+    }
+    v["limits"]["prefill_chunk"] = serde_json::json!(chunk);
+    v.to_string()
+}
+
 fn check(raw: i32) -> Result<(), Status> {
     if raw == 0 {
         Ok(())
@@ -464,7 +482,12 @@ impl Engine for NativeEngine {
         // SAFETY: p is a non-null NUL-terminated engine-owned C string,
         // valid until free_model; we copy it out immediately.
         let s = unsafe { std::ffi::CStr::from_ptr(p) }.to_string_lossy().into_owned();
-        if s.is_empty() { None } else { Some(with_engine_penalties(s)) }
+        if s.is_empty() {
+            return None;
+        }
+        // SAFETY: self.model is a live handle; the getter only reads the scratch's chunk.
+        let chunk = unsafe { sys::baseRT_max_prefill_chunk(self.model) };
+        Some(with_prefill_chunk(with_engine_penalties(s), chunk))
     }
 
     fn transcribe(
@@ -840,7 +863,7 @@ impl Engine for NativeEngine {
 
 #[cfg(test)]
 mod tests {
-    use super::with_engine_penalties;
+    use super::{with_engine_penalties, with_prefill_chunk};
     use serde_json::{json, Value};
 
     #[test]
@@ -855,5 +878,15 @@ mod tests {
         assert_eq!(v["sampling"]["engine_penalties"], "not on this device", "what the engine states wins");
         assert_eq!(with_engine_penalties("not json".into()), "not json");
         assert_eq!(with_engine_penalties("[1]".into()), "[1]");
+    }
+
+    #[test]
+    fn the_record_states_the_engine_prefill_chunk() {
+        let said = |record: &str, chunk| -> Value { serde_json::from_str(&with_prefill_chunk(record.to_string(), chunk)).unwrap() };
+        assert_eq!(said(r#"{"ops":{}}"#, 16384)["limits"], json!({"prefill_chunk": 16384}));
+        assert_eq!(said(r#"{"limits":{"max_seqs":8}}"#, 4096)["limits"], json!({"max_seqs": 8, "prefill_chunk": 4096}));
+        assert_eq!(said(r#"{"limits":{"prefill_chunk":2048}}"#, 4096)["limits"]["prefill_chunk"], 2048, "what the engine states wins");
+        assert!(said(r#"{"ops":{}}"#, 0).get("limits").is_none(), "no chunk, no limit");
+        assert_eq!(with_prefill_chunk("[1]".into(), 4096), "[1]");
     }
 }
