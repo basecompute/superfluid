@@ -2093,6 +2093,13 @@ fn codec_for_dialect(
             ),
             "atem",
         ),
+        "qwen4" => (
+            Box::new(
+                superfluid_daemon::qwen4::Qwen4Codec::from_tokenizer(tok)
+                    .map_err(|_| "--dialect qwen4 refused: the model does not carry Qwen4's chat protocol".to_string())?,
+            ),
+            "qwen4",
+        ),
         "raw" => (Box::new(superfluid_daemon::BundleCodec::from_tokenizer(tok)), "raw"),
         "template" => (
             Box::new(
@@ -2102,7 +2109,7 @@ fn codec_for_dialect(
             "template",
         ),
         "auto" => superfluid_daemon::codec::auto_codec_from_tokenizer(tok),
-        other => return Err(format!("unknown dialect '{other}' (chatml|atem|raw|template|auto)")),
+        other => return Err(format!("unknown dialect '{other}' (chatml|qwen4|atem|raw|template|auto)")),
     })
 }
 

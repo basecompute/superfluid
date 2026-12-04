@@ -360,6 +360,17 @@ pub trait TextCodec: Send {
         None
     }
 
+    /// `response_format_tag` for a request's template kwargs, for a dialect
+    /// whose generation prompt opens a reasoning block or not by them.
+    fn response_format_tag_for(
+        &self,
+        json_schema: &str,
+        kwargs: &serde_json::Map<String, serde_json::Value>,
+    ) -> Option<String> {
+        let _ = kwargs;
+        self.response_format_tag(json_schema)
+    }
+
     fn parse_tool_call(&self, raw: &str) -> Option<(String, String)> {
         self.parse_tool_call_with(raw, None)
     }
@@ -1438,7 +1449,7 @@ fn fixed_values(schema: &serde_json::Value, root: &serde_json::Value, depth: u32
     None
 }
 
-fn python_json(v: &serde_json::Value) -> String {
+pub(crate) fn python_json(v: &serde_json::Value) -> String {
     match v {
         serde_json::Value::Array(a) => format!("[{}]", a.iter().map(python_json).collect::<Vec<_>>().join(", ")),
         serde_json::Value::Object(o) => format!(
@@ -1978,6 +1989,13 @@ impl TextCodec for WithToolEnvelope {
     }
     fn response_format_tag(&self, json_schema: &str) -> Option<String> {
         self.inner.response_format_tag(json_schema)
+    }
+    fn response_format_tag_for(
+        &self,
+        json_schema: &str,
+        kwargs: &serde_json::Map<String, serde_json::Value>,
+    ) -> Option<String> {
+        self.inner.response_format_tag_for(json_schema, kwargs)
     }
     fn render_system_with_tools(
         &self,
@@ -2728,6 +2746,13 @@ pub fn auto_codec(
 pub fn auto_codec_from_tokenizer(
     tok: std::sync::Arc<dyn superfluid_engine::Tokenizer>,
 ) -> (Box<dyn TextCodec + Send + Sync>, &'static str) {
+    // Qwen4 states its reasoning effort in a system turn, gives tool results a
+    // `tool` turn and keeps a tight think block on every assistant turn: the
+    // curated ChatML dialect would frame it as Qwen3.5, and its Jinja template is
+    // for compatibility only (no anti-injection), so it gets its own codec.
+    if let Ok(c) = crate::qwen4::Qwen4Codec::from_tokenizer(std::sync::Arc::clone(&tok)) {
+        return (Box::new(c), "qwen4");
+    }
     let tmpl = crate::template_codec::TemplateCodec::from_tokenizer(std::sync::Arc::clone(&tok)).ok();
     let curated = chatml_codec_from_tokenizer(std::sync::Arc::clone(&tok)).ok();
     if let Some(c) = curated {
