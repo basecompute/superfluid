@@ -691,6 +691,51 @@ mod tests {
     }
 
     #[test]
+    fn a_string_argument_streams_on_the_learned_wire() {
+        use crate::tool_fragment::{ToolCallStream, ToolFragmentMode};
+        let delims = tool_delims().expect("the wire is learned");
+        let schemas = crate::codec::ToolSchemas::of_values(&[serde_json::json!({
+            "type": "function",
+            "function": {"name": "write_file", "parameters": {"type": "object", "properties": {
+                "path": {"type": "string"}, "content": {"type": "string"}, "mode": {"type": "integer"}
+            }}}
+        })]);
+        let content = "#!/usr/bin/env python3\nimport tkinter as tk\n\nroot = tk.Tk()\nroot.title(\"Test </parameter> Checkers\")\n";
+        let pairs = [
+            ("path".to_string(), serde_json::json!("test_simple.py")),
+            ("content".to_string(), serde_json::json!(content)),
+            ("mode".to_string(), serde_json::json!(420)),
+        ];
+        // As the model writes it between the call markers.
+        let body = format!("\n{}", call_body("write_file", &pairs));
+        let (_, parsed) = delims.parse(&body, schemas.as_deref()).expect("the wire parses its own call");
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&parsed).unwrap(),
+            serde_json::json!({"path": "test_simple.py", "content": content, "mode": 420})
+        );
+        for step in [1, 3, 7, 16, 10_000] {
+            let mut s = ToolCallStream::new(ToolFragmentMode::Delimited(delims.clone())).with_schemas(schemas.clone());
+            let (mut args, mut longest, mut i) = (String::new(), 0, 0);
+            while i < body.len() {
+                let j = (i + step).min(body.len());
+                let before = args.len();
+                for d in s.feed(&body[i..j]) {
+                    args.push_str(&d.arguments);
+                }
+                longest = longest.max(args.len() - before);
+                i = j;
+            }
+            for d in s.finish(&parsed) {
+                args.push_str(&d.arguments);
+            }
+            assert_eq!(args, parsed, "step {step}: the fragments are the parse's own text");
+            if step <= 16 {
+                assert!(longest <= 64, "step {step}: one feed sent {longest} bytes, the content was not streamed");
+            }
+        }
+    }
+
+    #[test]
     fn tool_results_follow_the_call_order_only_when_every_id_matches() {
         let mut asst = ChatMessage::new(role::ASSISTANT, "");
         for id in ["a", "b"] {
