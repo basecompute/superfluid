@@ -180,7 +180,8 @@ impl ToolCallStream {
         }
         if self.args_start.is_none() {
             let v = json_member_value_start(&self.body, "arguments")
-                .or_else(|| json_member_value_start(&self.body, "parameters"));
+                .or_else(|| json_member_value_start(&self.body, "parameters"))
+                .or_else(|| json_member_value_start(&self.body, "args"));
             let Some(v) = v else { return };
             let first = self.body.as_bytes()[v];
             if first != b'{' && first != b'[' {
