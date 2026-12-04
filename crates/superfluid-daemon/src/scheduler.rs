@@ -894,22 +894,37 @@ struct PrefillBudget {
     left: u64,
     tail_capped: bool,
     held_below: Option<u8>,
+    /// The tick's one prefilling lane: a prompt just past the budget splits
+    /// in two even chunks (see `offer`).
+    lone: bool,
 }
 
 impl PrefillBudget {
     const TAIL_FLOOR: u64 = 256;
 
     fn new(budget: u64) -> Self {
-        PrefillBudget { left: budget, tail_capped: false, held_below: None }
+        PrefillBudget { left: budget, tail_capped: false, held_below: None, lone: false }
+    }
+
+    fn lone(budget: u64) -> Self {
+        PrefillBudget { lone: true, ..Self::new(budget) }
     }
 
     /// Past the first completion, a prompt that fits in half again what is
     /// left goes whole: cut, its rest is one more engine forward next tick,
     /// and a forward's fixed cost (every expert's weights read once: ~45 ms
     /// on Qwen4-35B-A3B, M5 Ultra) outweighs the wait it adds to the tick.
+    ///
+    /// A lone lane's prompt past the budget by less than half of it goes in
+    /// two even chunks (rounded up to 64 rows), not a full one and a sliver:
+    /// the sliver's forward costs that fixed cost for a few rows (4144 tokens:
+    /// 4096 rows in 420 ms, then 48 rows in 59 ms).
     fn offer(&self, want: u64) -> u64 {
         if self.tail_capped && want <= self.left + self.left / 2 {
             return want;
+        }
+        if self.lone && !self.tail_capped && want > self.left && want < self.left + self.left / 2 {
+            return (want.div_ceil(2).div_ceil(64) * 64).min(self.left);
         }
         want.min(self.left)
     }
@@ -1186,6 +1201,16 @@ mod prefill_order_tests {
         let g = grants(4096, &[1000, 300, 200, 4000]);
         assert_eq!(g, vec![1000, 300, 200, 500]);
         assert_eq!(grants(4096, &[3000, 3000]), vec![3000, 1096]);
+    }
+
+    #[test]
+    fn a_lone_prompt_just_past_the_budget_splits_evenly() {
+        let b = PrefillBudget::lone(4096);
+        assert_eq!(b.offer(4144), 2112, "two chunks of ~2072, not 4096 + 48");
+        assert_eq!(b.offer(6000), 3008);
+        assert_eq!(b.offer(6144), 4096, "half again past it: a full chunk first");
+        assert_eq!(b.offer(4000), 4000, "within the budget: whole");
+        assert_eq!(PrefillBudget::new(4096).offer(4144), 4096, "beside other lanes: as before");
     }
 
     #[test]
@@ -4150,7 +4175,11 @@ impl Scheduler {
             .count()
             + self.queues.iter().map(|q| q.jobs.len()).sum::<usize>();
         self.plan_prefix_checkpoints();
-        let mut budget = PrefillBudget::new(tick_prefill_budget as u64);
+        let mut budget = if prefill_demand_lanes == 1 {
+            PrefillBudget::lone(tick_prefill_budget as u64)
+        } else {
+            PrefillBudget::new(tick_prefill_budget as u64)
+        };
         let media_one_run = media_one_run_a_chunk(
             self.host.capabilities().read().expect("capability record").get("serving", "media_runs_per_chunk"),
             self.lanes.iter().any(|l| matches!(l.phase, LanePhase::Decoding) && !l.preempted),
