@@ -13,6 +13,7 @@ mod exec;
 pub mod completion_bucket;
 pub mod files;
 pub mod harmony;
+pub mod inkling;
 pub mod keypolicy;
 pub mod launch;
 pub mod batches;
