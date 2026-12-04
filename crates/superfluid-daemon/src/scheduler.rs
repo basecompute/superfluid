@@ -91,8 +91,13 @@ const MAX_LONE_PREFILL_TICK_SECS: f64 = 16.0;
 /// the tick in flight, so this bounds its time to first token.
 const OPEN_PREFILL_TICK_SECS: f64 = 0.5;
 /// And in tokens, whatever the learned rate says: an engine that returns
-/// before its GPU work ends makes an early tick look all but free.
-const OPEN_PREFILL_TICK_MAX: u32 = 1024;
+/// before its GPU work ends makes an early tick look all but free. One
+/// engine-sized chunk (4096 rows on an M5): at 1024, a fast model's
+/// newcomers prefilled ~1k tokens a tick whatever the half second allowed
+/// (Qwen4-35B-A3B on an M5 Ultra, ~9.5k tok/s; served 2 / 4 x 1k-token
+/// requests: 218 -> 233 / 332 -> 351 tok/s aggregate, time to first token
+/// 0.29 -> 0.23 / 0.54 -> 0.47 s).
+const OPEN_PREFILL_TICK_MAX: u32 = 4096;
 
 /// The open tick's target on an engine that ends a tick at its next step when a
 /// preempting request arrives.
@@ -889,16 +894,38 @@ struct PrefillBudget {
     left: u64,
     tail_capped: bool,
     held_below: Option<u8>,
+    /// The tick's one prefilling lane: a prompt just past the budget splits
+    /// in two even chunks (see `offer`).
+    lone: bool,
 }
 
 impl PrefillBudget {
     const TAIL_FLOOR: u64 = 256;
 
     fn new(budget: u64) -> Self {
-        PrefillBudget { left: budget, tail_capped: false, held_below: None }
+        PrefillBudget { left: budget, tail_capped: false, held_below: None, lone: false }
     }
 
+    fn lone(budget: u64) -> Self {
+        PrefillBudget { lone: true, ..Self::new(budget) }
+    }
+
+    /// Past the first completion, a prompt that fits in half again what is
+    /// left goes whole: cut, its rest is one more engine forward next tick,
+    /// and a forward's fixed cost (every expert's weights read once: ~45 ms
+    /// on Qwen4-35B-A3B, M5 Ultra) outweighs the wait it adds to the tick.
+    ///
+    /// A lone lane's prompt past the budget by less than half of it goes in
+    /// two even chunks (rounded up to 64 rows), not a full one and a sliver:
+    /// the sliver's forward costs that fixed cost for a few rows (4144 tokens:
+    /// 4096 rows in 420 ms, then 48 rows in 59 ms).
     fn offer(&self, want: u64) -> u64 {
+        if self.tail_capped && want <= self.left + self.left / 2 {
+            return want;
+        }
+        if self.lone && !self.tail_capped && want > self.left && want < self.left + self.left / 2 {
+            return (want.div_ceil(2).div_ceil(64) * 64).min(self.left);
+        }
         want.min(self.left)
     }
 
@@ -1069,11 +1096,12 @@ mod prefill_order_tests {
     fn an_open_tick_prefills_whole_chunks_for_about_half_a_second() {
         use super::open_prefill_tick_cap;
         assert_eq!(open_prefill_tick_cap(1.0 / 1200.0, super::OPEN_PREFILL_TICK_SECS), 512, "600 tokens round down to one chunk");
-        assert_eq!(open_prefill_tick_cap(1.0 / 5000.0, super::OPEN_PREFILL_TICK_SECS), 1024, "2500 tokens, at most two chunks");
+        assert_eq!(open_prefill_tick_cap(1.0 / 5000.0, super::OPEN_PREFILL_TICK_SECS), 2048, "2500 tokens round down to four chunks");
+        assert_eq!(open_prefill_tick_cap(1.0 / 9500.0, super::OPEN_PREFILL_TICK_SECS), 4096, "a 35B-A3B on an M5 Ultra: 4750 tokens, one engine chunk");
         assert_eq!(open_prefill_tick_cap(1.0, super::OPEN_PREFILL_TICK_SECS), 128, "never below one step");
         assert_eq!(open_prefill_tick_cap(1.0 / 330.0, super::OPEN_PREFILL_TICK_SECS), 128, "a 27B: 165 tokens round down to one step");
         assert_eq!(open_prefill_tick_cap(1.0 / 700.0, super::OPEN_PREFILL_TICK_SECS), 256, "350 tokens, two steps");
-        assert_eq!(open_prefill_tick_cap(1e-6, super::OPEN_PREFILL_TICK_SECS), 1024, "never above two chunks, whatever an early tick suggests");
+        assert_eq!(open_prefill_tick_cap(1e-6, super::OPEN_PREFILL_TICK_SECS), 4096, "never above an engine chunk, whatever an early tick suggests");
         assert_eq!(
             open_prefill_tick_cap(1.0 / 330.0, super::OPEN_PREFILL_TICK_SECS_YIELDING),
             512,
@@ -1173,6 +1201,24 @@ mod prefill_order_tests {
         let g = grants(4096, &[1000, 300, 200, 4000]);
         assert_eq!(g, vec![1000, 300, 200, 500]);
         assert_eq!(grants(4096, &[3000, 3000]), vec![3000, 1096]);
+    }
+
+    #[test]
+    fn a_lone_prompt_just_past_the_budget_splits_evenly() {
+        let b = PrefillBudget::lone(4096);
+        assert_eq!(b.offer(4144), 2112, "two chunks of ~2072, not 4096 + 48");
+        assert_eq!(b.offer(6000), 3008);
+        assert_eq!(b.offer(6144), 4096, "half again past it: a full chunk first");
+        assert_eq!(b.offer(4000), 4000, "within the budget: whole");
+        assert_eq!(PrefillBudget::new(4096).offer(4144), 4096, "beside other lanes: as before");
+    }
+
+    #[test]
+    fn the_tail_takes_a_prompt_whole_when_it_fits_in_half_again() {
+        assert_eq!(grants(4096, &[709, 995, 1008]), vec![709, 995, 0], "the next 1k prompt finishes in this tick");
+        assert_eq!(grants(4096, &[1000, 1500]), vec![1000, 1500]);
+        assert_eq!(grants(4096, &[1000, 1501]), vec![1000, 1000], "past half again: cut as before");
+        assert_eq!(grants(1024, &[900, 200]), vec![900, 124], "within the budget's rest the cap stands");
     }
 
     #[test]
@@ -4129,7 +4175,11 @@ impl Scheduler {
             .count()
             + self.queues.iter().map(|q| q.jobs.len()).sum::<usize>();
         self.plan_prefix_checkpoints();
-        let mut budget = PrefillBudget::new(tick_prefill_budget as u64);
+        let mut budget = if prefill_demand_lanes == 1 {
+            PrefillBudget::lone(tick_prefill_budget as u64)
+        } else {
+            PrefillBudget::new(tick_prefill_budget as u64)
+        };
         let media_one_run = media_one_run_a_chunk(
             self.host.capabilities().read().expect("capability record").get("serving", "media_runs_per_chunk"),
             self.lanes.iter().any(|l| matches!(l.phase, LanePhase::Decoding) && !l.preempted),
