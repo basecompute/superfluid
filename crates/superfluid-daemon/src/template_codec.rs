@@ -76,6 +76,7 @@ pub struct TemplateCodec {
     template_digest: u64,
     mentions_reasoning_effort: bool,
     harmony: Option<crate::harmony::HarmonyIds>,
+    inkling: Option<crate::inkling::InklingIds>,
     effort_ladders: Vec<(EffortContext, Option<Vec<&'static str>>)>,
     thinking_switch: bool,
 }
@@ -137,6 +138,11 @@ impl TemplateCodec {
             terminators.push(h.ret);
             terminators.push(h.call);
         }
+        let inkling = crate::inkling::InklingIds::discover(&specials, &source).filter(|_| harmony.is_none());
+        if let Some(ids) = &inkling {
+            markers.extend(ids.markers());
+            terminators.extend(ids.terminators());
+        }
         if let (Some(o), Some(c)) = (
             find(crate::codec::GEMMA_TOOL_RESPONSE_OPEN),
             find(crate::codec::GEMMA_TOOL_RESPONSE_CLOSE),
@@ -184,6 +190,7 @@ impl TemplateCodec {
             template_digest,
             mentions_reasoning_effort,
             harmony,
+            inkling,
             effort_ladders: Vec::new(),
             thinking_switch: false,
         };
@@ -665,10 +672,13 @@ impl TextCodec for TemplateCodec {
     }
 
     fn channelizer(&self) -> Box<dyn Channelizer> {
-        match self.harmony {
-            Some(ids) => Box::new(crate::harmony::HarmonyChannelizer::new(self.inner.tokenizer(), ids)),
-            None => Box::new(Segmenter::new(self.markers.clone()).with_names(self.channel_names.clone())),
+        if let Some(ids) = self.harmony {
+            return Box::new(crate::harmony::HarmonyChannelizer::new(self.inner.tokenizer(), ids));
         }
+        if let Some(ids) = &self.inkling {
+            return Box::new(crate::inkling::InklingChannelizer::new(ids.clone()));
+        }
+        Box::new(Segmenter::new(self.markers.clone()).with_names(self.channel_names.clone()))
     }
 
     fn parse_tool_call_with(
@@ -700,6 +710,13 @@ impl TextCodec for TemplateCodec {
             } else {
                 crate::harmony::auto_call_tag(ids, tool_jsons)
             };
+        }
+        if self.inkling.is_some() {
+            // Inkling's call body says `args`, not the JSON wire's `arguments`, and its frame
+            // opens with the message token the model's thinking and answer open with too. A
+            // model-chosen call goes unconstrained, as GLM's and Gemma's do; a forced one keeps
+            // the call grammar, written into the call channel the lane is primed on.
+            return None;
         }
         match &self.tool_wire {
             ToolWire::Envelope(e) => {
