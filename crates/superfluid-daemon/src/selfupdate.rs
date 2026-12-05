@@ -2164,10 +2164,12 @@ pub fn run(args: &[String]) -> i32 {
             }
         },
         // What a launch starts in the background when the daily read is due: the record alone, nothing printed.
-        Some("check") if args.len() == 2 && args[1] == "--record" => match check_now(&home, &catalog, crate::autoupdate::wait(&home, &|k| std::env::var(k).ok()).days, &listing_source()) {
-            Ok(_) => 0,
-            Err(_) => 1,
-        },
+        // The runtimes' newest installs are read too: one of them may have a release while superfluid has none.
+        Some("check") if args.len() == 2 && args[1] == "--record" => {
+            let found = check_now(&home, &catalog, crate::autoupdate::wait(&home, &|k| std::env::var(k).ok()).days, &listing_source());
+            crate::runtime_updates::record(&home, &catalog);
+            i32::from(found.is_err())
+        }
         Some("auto-update") => crate::autoupdate::auto_update_command(&home, &args[1..].iter().map(String::as_str).collect::<Vec<_>>()),
         // What an automatic update leaves running for a package manager's copy: it runs the manager once nothing runs from the copy.
         Some("background-update") if args.len() == 1 => crate::autoupdate::background_update(&home, &exe, None),
