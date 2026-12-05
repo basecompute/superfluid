@@ -381,7 +381,7 @@ pub fn at_launch(args: &[String], no_update_flag: bool) {
     // The record answers for this wait (the setting changed since, or the variable differs) from the releases it
     // keeps, so environments with different waits share the one read a day; one from before they were kept, made
     // under another wait, names nothing for this one, and is read again once.
-    let due = check.due() || !check.answers(wait);
+    let due = check.due() || !check.answers(wait) || crate::runtime_updates::Record::read(&home).due();
     let check = check.under(wait);
     let newer = check.newer_than(from).map(str::to_string);
     let planned = newer.as_deref().map(|n| plan(&exe, mode, &check, from, n));
@@ -390,7 +390,10 @@ pub fn at_launch(args: &[String], no_update_flag: bool) {
     if due && planned != Some(Plan::Here) {
         refresh_in_background(&home, &exe, wait);
     }
-    let (Some(newer), Some(planned)) = (newer, planned) else { return };
+    // The runtimes, when superfluid itself is not replaced: a runtime may have a release this version runs while
+    // superfluid has none, and one a running server used when superfluid last updated was left behind then.
+    let runtimes = || crate::runtime_updates::at_launch(&home, &exe, mode == Mode::Update, runtime_named(args));
+    let (Some(newer), Some(planned)) = (newer, planned) else { return runtimes() };
     let notes = check.notes_url().unwrap_or_default();
     match planned {
         Plan::Here => {
@@ -410,6 +413,18 @@ pub fn at_launch(args: &[String], no_update_flag: bool) {
             }
         },
         Plan::Notice => notice(&home, &exe, wait),
+    }
+    // superfluid stays this version (its update is in the background, or only named): its runtimes still update.
+    runtimes();
+}
+
+/// The runtime a `runtime <sub> <id>` changes itself, which the runtime updates at its launch leave to it.
+fn runtime_named(args: &[String]) -> Option<RuntimeId> {
+    match args {
+        [runtime, sub, id, ..] if runtime == "runtime" && matches!(sub.as_str(), "install" | "update" | "repair" | "remove" | "use") => {
+            RuntimeId::parse(id).map(RuntimeId::base)
+        }
+        _ => None,
     }
 }
 
@@ -437,6 +452,7 @@ fn refresh_in_background(home: &Path, exe: &Path, wait: u32) {
     if claimed(check, wait).write(home).is_err() {
         return;
     }
+    crate::runtime_updates::claim(home);
     let mut cmd = Command::new(exe);
     cmd.args(["self", "check", "--record"])
         .env(selfupdate::NO_CHECK_ENV, "1")
@@ -714,7 +730,7 @@ fn by_new_version(bin: &Path, catalog: &Catalog, from: &str, args: &[&str]) -> C
 }
 
 /// This process's stderr, for a child to write its stdout to; nowhere when it cannot be had.
-fn stderr_for_child() -> Stdio {
+pub(crate) fn stderr_for_child() -> Stdio {
     #[cfg(unix)]
     {
         use std::os::fd::AsFd;
