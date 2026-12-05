@@ -400,9 +400,25 @@ fn auto_ranked(
     }
     if is_mtp_head_kind(head) {
         ranked.push("mtp-head".to_string());
+        // Beside the bundle's own head, only a drafter made for this model: one the catalog pairs
+        // with it, or one named after it. `fits` compares shapes only, and a drafter trained for a
+        // sibling of the same shape (Qwen3.6-35B-A3B's DFlash2 beside Qwen4-35B-A3B) drafts poorly
+        // for it: as a fallback it takes rounds from the head and pulls the gate's measure down.
+        found.retain(|(_, p)| made_for(target, h, p, pairings));
     }
     ranked.extend(found.into_iter().map(|(kind, p)| format!("{kind}:{}", p.display())));
     ranked
+}
+
+/// Whether `drafter` was made for `target`: the catalog pairs it with the target, or its bundle
+/// names carry one of the target's (as `find_drafters` ranks a named drafter first).
+fn made_for(target: &Path, th: &serde_json::Value, drafter: &Path, pairings: &Pairings) -> bool {
+    if pairings.id_of(target).is_some_and(|t| pairings.rank(drafter, &t).is_some()) {
+        return true;
+    }
+    let Some(dh) = read_base_header(drafter) else { return false };
+    let target_names = bundle_names(target, th);
+    bundle_names(drafter, &dh).iter().any(|d| target_names.iter().any(|t| d.contains(t.as_str())))
 }
 
 /// The drafter `--speculate auto` pulls before it settles, as `<id>:<variant>`: the one the hub
@@ -991,6 +1007,31 @@ mod tests {
             names(auto_ranked(&t, &bare, &dirs, &marked, true)),
             ["Qwen3.8-27B-DFlash2-Q4.base", "Qwen3.8-27B-DSpark-Q4.base"]
         );
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn beside_its_own_head_auto_skips_a_drafter_made_for_another_model() {
+        let root = scratch("foreign");
+        let mut h = target("Qwen4-35B-A3B", "base_q4");
+        h["speculator"] = serde_json::json!({"config": {"kind": "mtp"}});
+        let t = bundle(&root, "m/Qwen4-35B-A3B-Q4.base", h.clone());
+        let dirs = auto_search_dirs(&t)[..3].to_vec();
+        let names = |ranked: Vec<String>| -> Vec<String> {
+            ranked.iter().map(|r| r.rsplit('/').next().unwrap_or(r).to_string()).collect()
+        };
+        // Same shape, another model's drafter: it fits, but auto keeps the head alone.
+        bundle(&root, "m/Qwen3.6-35B-A3B-DFlash2-Q4.base", drafter("dflash", "Qwen3.6-35B-A3B-DFlash2", "base_q4", 1));
+        assert_eq!(names(auto_ranked(&t, &h, &dirs, &Pairings::default(), true)), ["mtp-head"]);
+        // One named after the target still follows the head.
+        bundle(&root, "m/Qwen4-35B-A3B-DFlash2-Q4.base", drafter("dflash", "Qwen4-35B-A3B-DFlash2", "base_q4", 1));
+        assert_eq!(
+            names(auto_ranked(&t, &h, &dirs, &Pairings::default(), true)),
+            ["mtp-head", "Qwen4-35B-A3B-DFlash2-Q4.base"]
+        );
+        // A target without a head keeps taking any fitting drafter.
+        let bare = target("Qwen4-35B-A3B", "base_q4");
+        assert_eq!(names(auto_ranked(&t, &bare, &dirs, &Pairings::default(), true)).len(), 2);
         std::fs::remove_dir_all(&root).ok();
     }
 
