@@ -268,6 +268,17 @@ pub fn plan_with(req: &Request, host: &Host, pins: &[Pin], releases: &Value) -> 
         .filter(|r| r["prerelease"].as_bool().unwrap_or(false))
         .filter_map(|r| Some(r["tag_name"].as_str()?.trim_start_matches('v').to_string()))
         .collect();
+    // ISO days compare as text.
+    let too_new: Vec<String> = match &req.published_by {
+        Some(day) => releases
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|r| !r["published_at"].as_str().and_then(|at| at.get(..10)).is_some_and(|at| at <= day.as_str()))
+            .filter_map(|r| Some(r["tag_name"].as_str()?.trim_start_matches('v').to_string()))
+            .collect(),
+        None => Vec::new(),
+    };
     let mut published: Vec<(String, Option<u32>, Asset)> = releases
         .as_array()
         .map(|rs| {
@@ -315,8 +326,9 @@ pub fn plan_with(req: &Request, host: &Host, pins: &[Pin], releases: &Value) -> 
         }
         None => {
             // The newest this build drives, pinned or not; a pin stays ahead of the listed copy of its own version, and a
-            // pre-release is installed only when named.
-            let listed = published.into_iter().filter(|(v, _, _)| !prerelease.contains(v));
+            // pre-release is installed only when named. Asked for what was out by a day (an automatic update under a
+            // wait), a release listed for a later day, or for none, is passed over; the pins are this superfluid's own.
+            let listed = published.into_iter().filter(|(v, _, _)| !prerelease.contains(v) && !too_new.contains(v));
             let mut known: Vec<(String, Option<u32>, Asset)> = pinned_here.into_iter().chain(listed).collect();
             known.sort_by_key(|(v, _, _)| std::cmp::Reverse(version_key(v)));
             let found = known.into_iter().find(|(v, abi, _)| drives(v, *abi));
@@ -448,6 +460,27 @@ mod tests {
         pre["prerelease"] = json!(true);
         let p = &plan_with(&Request::default(), &mac(), &pins, &json!([pre, release("0.4.7", Some(same))])).unwrap()[0];
         assert_eq!(p.version, "0.4.7", "a pre-release is never the newest");
+    }
+
+    #[test]
+    fn asked_for_what_was_out_by_a_day_the_newest_release_published_by_then_is_installed() {
+        let same = abi();
+        let out = |v: &str, at: &str| {
+            let mut r = release(v, Some(same));
+            r["published_at"] = json!(format!("{at}T09:30:00Z"));
+            r
+        };
+        let pins = [pin("0.4.5", Some(same), "ef")];
+        let releases = json!([out("0.4.8", "2026-03-09"), out("0.4.7", "2026-03-05"), out("0.4.6", "2026-03-01"), release("0.4.9", Some(same))]);
+        let by = |day: &str| Request { published_by: Some(day.into()), ..Request::default() };
+        let planned = |req: &Request| plan_with(req, &mac(), &pins, &releases).unwrap().remove(0).version;
+        assert_eq!(planned(&Request::default()), "0.4.9", "with no day, the newest");
+        assert_eq!(planned(&by("2026-03-09")), "0.4.8", "out on the day itself; one with no date is never out by a day");
+        assert_eq!(planned(&by("2026-03-08")), "0.4.7", "the newest out by then, not none");
+        assert_eq!(planned(&by("2026-03-01")), "0.4.6");
+        assert_eq!(planned(&by("2026-02-28")), "0.4.5", "none out by then: the pin, which came with this superfluid");
+        let named = Request { version: Some("0.4.8".into()), ..by("2026-03-01") };
+        assert_eq!(planned(&named), "0.4.8", "a release named is installed whatever the day");
     }
 
     #[test]

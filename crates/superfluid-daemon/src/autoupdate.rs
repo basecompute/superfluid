@@ -381,7 +381,8 @@ pub fn at_launch(args: &[String], no_update_flag: bool) {
     // The record answers for this wait (the setting changed since, or the variable differs) from the releases it
     // keeps, so environments with different waits share the one read a day; one from before they were kept, made
     // under another wait, names nothing for this one, and is read again once.
-    let due = check.due() || !check.answers(wait) || crate::runtime_updates::Record::read(&home).due();
+    let runtimes_read = crate::runtime_updates::Record::read(&home);
+    let due = check.due() || !check.answers(wait) || runtimes_read.due() || !runtimes_read.answers(wait);
     let check = check.under(wait);
     let newer = check.newer_than(from).map(str::to_string);
     let planned = newer.as_deref().map(|n| plan(&exe, mode, &check, from, n));
@@ -392,7 +393,7 @@ pub fn at_launch(args: &[String], no_update_flag: bool) {
     }
     // The runtimes, when superfluid itself is not replaced: a runtime may have a release this version runs while
     // superfluid has none, and one a running server used when superfluid last updated was left behind then.
-    let runtimes = || crate::runtime_updates::at_launch(&home, &exe, mode == Mode::Update, runtime_named(args));
+    let runtimes = || crate::runtime_updates::at_launch(&home, &exe, mode == Mode::Update, wait, runtime_named(args));
     let (Some(newer), Some(planned)) = (newer, planned) else { return runtimes() };
     let notes = check.notes_url().unwrap_or_default();
     match planned {
@@ -452,7 +453,7 @@ fn refresh_in_background(home: &Path, exe: &Path, wait: u32) {
     if claimed(check, wait).write(home).is_err() {
         return;
     }
-    crate::runtime_updates::claim(home);
+    crate::runtime_updates::claim(home, wait);
     let mut cmd = Command::new(exe);
     cmd.args(["self", "check", "--record"])
         .env(selfupdate::NO_CHECK_ENV, "1")

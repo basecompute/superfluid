@@ -7,6 +7,12 @@
 //! for each runtime whose newest install is not here yet: in the foreground in a terminal, as the update of superfluid
 //! itself is made, else as one line per release. A runtime pinned to an install, or one a running server uses, stays
 //! as it is (one line says so) and is tried again at the next launch; a failed update is not tried again for a day.
+//!
+//! The wait (`superfluid self auto-update wait <days>`) governs these as it does superfluid's own updates: the read
+//! asks each adapter for the newest install whose release was out that long, the record says which wait it was read
+//! under, and the update a launch runs asks for the same. `superfluid runtime update <id>` run by hand takes the
+//! newest at once. Only an adapter that reads a release listing (basert) has releases to hold back: a version in an
+//! adapter's own recipe came with the superfluid that carries it.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -34,6 +40,8 @@ pub struct Newest {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Record {
     pub checked_at: u64,
+    /// The wait, in days, the newest installs were read under: each was out that long when it was read.
+    pub wait: u32,
     /// By runtime id (`basert`).
     pub newest: BTreeMap<String, Newest>,
     /// The install an automatic update last tried, and when, by runtime id.
@@ -54,6 +62,7 @@ impl Record {
         let map = |k: &str| v[k].as_object().cloned().unwrap_or_default();
         Record {
             checked_at: v["checked_at"].as_u64().unwrap_or(0),
+            wait: v["wait_days"].as_u64().and_then(|d| u32::try_from(d).ok()).unwrap_or(0),
             newest: map("newest")
                 .into_iter()
                 .filter_map(|(id, n)| Some((id, Newest { install: n["install"].as_str()?.to_string(), version: n["version"].as_str()?.to_string() })))
@@ -67,6 +76,7 @@ impl Record {
         std::fs::create_dir_all(home).map_err(|e| format!("{}: {e}", home.display()))?;
         let v = json!({
             "checked_at": self.checked_at,
+            "wait_days": self.wait,
             "newest": self.newest.iter().map(|(id, n)| (id.clone(), json!({"install": n.install, "version": n.version}))).collect::<serde_json::Map<_, _>>(),
             "attempted": self.attempted.iter().map(|(id, (i, at))| (id.clone(), json!({"install": i, "at": at}))).collect::<serde_json::Map<_, _>>(),
             "notified": self.notified.iter().map(|(id, i)| (id.clone(), json!(i))).collect::<serde_json::Map<_, _>>(),
@@ -80,14 +90,29 @@ impl Record {
         selfupdate::now_secs().saturating_sub(self.checked_at) >= DAY
     }
 
+    /// Whether what the record names may be installed, or said to be out, under `wait`: it was read under that wait
+    /// or a longer one, and a release out that long then is out that long now.
+    pub fn answers(&self, wait: u32) -> bool {
+        self.wait >= wait
+    }
+
+    /// The record for a read under `wait`: one read under a shorter wait names releases this wait may still hold
+    /// back, so it names nothing until the read is made.
+    fn under(self, wait: u32) -> Record {
+        match self.answers(wait) {
+            true => self,
+            false => Record { wait, newest: BTreeMap::new(), ..self },
+        }
+    }
+
     fn tried(&self, id: &str, install: &str) -> bool {
         self.attempted.get(id).is_some_and(|(i, at)| i == install && selfupdate::now_secs().saturating_sub(*at) < DAY)
     }
 }
 
-/// Marks the read made now, so the launches after the one that starts it do not start it again.
-pub fn claim(home: &Path) {
-    let record = Record::read(home);
+/// Marks the read under `wait` made now, so the launches after the one that starts it do not start it again.
+pub fn claim(home: &Path, wait: u32) {
+    let record = Record::read(home).under(wait);
     let _ = Record { checked_at: selfupdate::now_secs(), ..record }.write(home);
 }
 
@@ -108,9 +133,10 @@ fn family(backend: &str) -> String {
 }
 
 /// The read: each installed runtime's adapter asked for the newest install it makes here for the backend of the
-/// default install. An adapter that could not reach its listing (an offline plan) leaves what the record held.
-pub fn record(home: &Path, catalog: &Catalog) -> Record {
-    let mut record = Record::read(home);
+/// default install, of the releases out `wait` days. An adapter that could not reach its listing (an offline plan)
+/// leaves what the record held, where that was read under this wait or a longer one.
+pub fn record(home: &Path, catalog: &Catalog, wait: u32) -> Record {
+    let mut record = Record::read(home).under(wait);
     for id in installed(catalog) {
         let Some(current) = installs::default(catalog, id) else {
             continue;
@@ -118,7 +144,7 @@ pub fn record(home: &Path, catalog: &Catalog) -> Record {
         let Ok(installer) = installs::installer(catalog, id) else {
             continue;
         };
-        let req = Request { backend: Some(family(&current.manifest.backend)), ..Request::default() };
+        let req = Request { backend: Some(family(&current.manifest.backend)), published_by: selfupdate::published_by(wait), ..Request::default() };
         let Ok(plans) = installs::plan(&installer, &req) else {
             continue;
         };
@@ -129,8 +155,18 @@ pub fn record(home: &Path, catalog: &Catalog) -> Record {
         record.newest.insert(id.name().to_string(), Newest { install: newest.install.clone(), version: newest.version.clone() });
     }
     record.checked_at = selfupdate::now_secs();
+    record.wait = wait;
     let _ = record.write(home);
     record
+}
+
+/// What a launch runs to update runtime `id` under `wait`: `runtime update <id>`, for the newest install out that long.
+fn update_args(id: RuntimeId, wait: u32) -> Vec<String> {
+    let mut args = vec!["runtime".to_string(), "update".to_string(), id.name().to_string()];
+    if let Some(day) = selfupdate::published_by(wait) {
+        args.extend(["--published-by".to_string(), day]);
+    }
+    args
 }
 
 /// What a launch does about one runtime the record says is behind.
@@ -190,10 +226,14 @@ pub(crate) fn step(record: &Record, id: RuntimeId, current: &str, newest: &Newes
 }
 
 /// What a launch in `mode` runs before its command: each runtime the record says is behind is updated (or named,
-/// once). `skip` is the runtime the command itself installs, updates, repairs or removes, which it is left to.
-pub(crate) fn at_launch(home: &Path, exe: &Path, update: bool, skip: Option<RuntimeId>) {
+/// once). `wait` is the wait here: a record read under a shorter one names nothing for this launch, and is read
+/// again. `skip` is the runtime the command itself installs, updates, repairs or removes, which it is left to.
+pub(crate) fn at_launch(home: &Path, exe: &Path, update: bool, wait: u32, skip: Option<RuntimeId>) {
     let catalog = Catalog::from_env();
     let mut record = Record::read(home);
+    if !record.answers(wait) {
+        return;
+    }
     let behind = behind(&record, &catalog);
     if behind.is_empty() {
         return;
@@ -217,7 +257,7 @@ pub(crate) fn at_launch(home: &Path, exe: &Path, update: bool, skip: Option<Runt
                 let _ = record.write(home);
                 eprintln!("superfluid: updating {id} {} to {}", current.name, newest.version);
                 let mut cmd = Command::new(exe);
-                cmd.args(["runtime", "update", id.name()])
+                cmd.args(update_args(id, wait))
                     .env("SUPERFLUID_HOME", catalog.home())
                     .env(crate::autoupdate::NO_UPDATE_ENV, "1")
                     .env(selfupdate::NO_CHECK_ENV, "1")
@@ -290,7 +330,7 @@ mod tests {
     #[test]
     fn the_record_reads_back_what_it_wrote() {
         let home = std::env::temp_dir().join(format!("sf-rtcheck-{}", std::process::id()));
-        let mut r = Record { checked_at: 42, ..Record::default() };
+        let mut r = Record { checked_at: 42, wait: 3, ..Record::default() };
         r.newest.insert("basert".into(), newest("0.5.9"));
         r.attempted.insert("basert".into(), ("0.5.9-metal".into(), 7));
         r.notified.insert("llamacpp".into(), "b1-cpu".into());
@@ -298,5 +338,45 @@ mod tests {
         assert_eq!(Record::read(&home), r);
         assert!(Record { checked_at: 0, ..Record::default() }.due());
         let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn a_record_read_under_a_shorter_wait_names_nothing_for_a_longer_one() {
+        let mut r = Record { checked_at: 42, wait: 3, ..Record::default() };
+        r.newest.insert("basert".into(), newest("0.5.9"));
+        r.notified.insert("basert".into(), "0.5.8-metal".into());
+        assert!(r.answers(3) && r.answers(0), "out 3 days is out for any shorter wait");
+        assert!(!r.answers(7));
+        assert_eq!(r.clone().under(3), r);
+        assert_eq!(r.clone().under(0), r, "a read under a longer wait is kept: it names nothing a shorter one holds back");
+        let held = r.clone().under(7);
+        assert_eq!((held.wait, held.newest.len(), held.checked_at, &held.notified), (7, 0, 42, &r.notified));
+        assert!(!Record::default().answers(1), "a record that states no wait was read under none");
+    }
+
+    #[test]
+    fn a_claim_for_a_longer_wait_drops_what_the_record_named() {
+        let home = std::env::temp_dir().join(format!("sf-rtclaim-{}", std::process::id()));
+        let mut r = Record { checked_at: 1, wait: 0, ..Record::default() };
+        r.newest.insert("basert".into(), newest("0.5.9"));
+        r.write(&home).unwrap();
+        claim(&home, 0);
+        assert_eq!(Record::read(&home).newest, r.newest, "the same wait: what it named stands while the read is made");
+        claim(&home, 7);
+        let claimed = Record::read(&home);
+        assert_eq!((claimed.wait, claimed.newest.len(), claimed.due()), (7, 0, false), "nothing to update from until the read lands");
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn an_update_under_a_wait_asks_for_what_was_out_that_long() {
+        assert_eq!(update_args(b(), 0), ["runtime", "update", "basert"]);
+        let waited = update_args(b(), 7);
+        assert_eq!(waited[..4], ["runtime", "update", "basert", "--published-by"]);
+        assert_eq!(Some(waited[4].clone()), selfupdate::published_by(7));
+        let day = |s: &str| s.split('-').map(|p| p.parse::<i64>().unwrap()).collect::<Vec<_>>();
+        assert_eq!(day(&waited[4]).len(), 3, "{}", waited[4]);
+        assert!(selfupdate::out_for(&waited[4], 7, (selfupdate::now_secs() / 86_400) as i64), "a release of that day has been out the wait");
+        assert!(selfupdate::published_by(8).unwrap() < waited[4], "a longer wait, an earlier day");
     }
 }
