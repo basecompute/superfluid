@@ -253,6 +253,15 @@ fn least_trial_cells(n_batch: u32) -> u32 {
 /// the steps that run in it. How much it is depends on the build, the backend
 /// and the shape, so it is measured.
 ///
+/// Two small contexts price a cell where they were measured. Since b13028
+/// llama.cpp's Metal backend reserves that room only for a batch whose
+/// sequences are each given twenty tokens or more, and a context is reserved
+/// the costliest of the batch shapes it could be given: with 32 ids, none of
+/// it up to some 22,600 cells of Qwen3-0.6B (1 kB a cell beside the KV), and
+/// one sequence's worth past them (5 kB). A pool of 203,520 cells priced at
+/// the smaller figure took 750 MB more than its share, so the pool that is
+/// made is read again and fitted by what it took (`refitted_cells`).
+///
 /// A trial is a measurement and never a condition of opening the model: the
 /// device may hold the pool it will be given and not a trial larger than it.
 /// Where a trial cannot be made the two are halved, down to `least` cells, and
@@ -974,9 +983,38 @@ impl LlamaRuntime {
         // A buffer per sequence is sized per lane; only a shared pool shrinks.
         if !streams && cfg.cells_total == 0 {
             if let Some(d) = &device {
+                let mut per_cell = cost.map_or(kv_bytes_per_token, |c| c.bytes_per_cell);
+                // The pool was priced on two contexts a hundredth its size, and what its own
+                // took is the last word (`refitted_cells`): since b13028 a cell of a large
+                // context costs more than a cell of a small one. A refit by less than the
+                // 256 cells llama.cpp rounds a context up by is not worth making it again.
+                let left = device_free_bytes();
+                // SAFETY: ctx is live.
+                let made = (unsafe { sys::llama_n_ctx(ctx) } as u64, free.saturating_sub(left));
+                let refit = cost.filter(|_| left > 0).and_then(|priced| {
+                    superfluid_executor::sizing::refitted_cells(desired, cfg.max_seq_len as u64, priced, made, free, headroom)
+                });
+                if let Some((fewer, shown)) = refit {
+                    let fewer = fewer.max(CONTEXT_FLOOR as u64).min(u32::MAX as u64) as u32;
+                    if fewer.saturating_add(256) <= cells {
+                        eprintln!(
+                            "superfluid-workerd: llamacpp KV pool refitted to {} tokens (from {}): at that size a token takes \
+                             {:.0} kB on {}, not the {:.0} kB of the small contexts it was priced on",
+                            superfluid_executor::sizing::tokens(fewer as u64),
+                            superfluid_executor::sizing::tokens(cells as u64),
+                            shown.bytes_per_cell as f64 / 1e3,
+                            d.backend,
+                            per_cell as f64 / 1e3,
+                        );
+                        // SAFETY: ctx is live and owned here; nothing else holds it.
+                        unsafe { sys::llama_free(ctx) };
+                        cells = fewer;
+                        ctx = make_context(cells)?;
+                        per_cell = shown.bytes_per_cell;
+                    }
+                }
                 let budget = (superfluid_executor::sizing::PLANNING_SHARE * d.total as f64) as u64;
                 let left = device_free_bytes();
-                let per_cell = cost.map_or(kv_bytes_per_token, |c| c.bytes_per_cell);
                 let over = superfluid_executor::sizing::cells_over_budget(budget, left, per_cell);
                 let fewer = (cells as u64).saturating_sub(over).max(CONTEXT_FLOOR as u64) as u32;
                 if fewer < cells {
