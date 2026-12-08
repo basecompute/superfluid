@@ -113,6 +113,17 @@ const OPEN_PREFILL_TICK_SECS_LONE: f64 = 4.0;
 /// M5 Pro prefills ~3000 tok/s, so 2048-token ticks cut an 8k prompt into chunks
 /// half the engine's (3050 tok/s served against 3640 for its 4096-row chunks).
 const OPEN_PREFILL_TICK_MAX_LONE: u32 = 4096;
+
+/// A lone lane's cap on an engine that prefills more than that in one forward
+/// (`limits.prefill_chunk`): one whole engine chunk, up to the solo budget. A
+/// forward's fixed cost is paid per chunk (every expert's weights read once:
+/// ~45 ms on Qwen4-35B-A3B, M5 Ultra), and the engine sized its scratch for the
+/// chunk. Qwen4-35B-A3B Q4all on an M5 Ultra (16384-row chunks), served
+/// prefill at 4.8K / 17K / 34K-token prompts (oMLX protocol): 9.06K / 8.97K /
+/// 8.90K tok/s in 4096-token ticks, 10.0K / 9.6K / 9.2K in whole chunks.
+fn lone_prefill_max(engine_chunk: Option<u64>) -> u32 {
+    engine_chunk.map_or(0, |c| c.min(SOLO_PREFILL_BUDGET as u64) as u32).max(OPEN_PREFILL_TICK_MAX_LONE)
+}
 /// A lone lane's tick on an engine that never teaches the rate (one that fuses a
 /// lone prompt into its decode rounds reports no prefill phase): about the target
 /// for a large dense model (Qwen3.8-27B on an M5 Pro, ~600 tok/s).
@@ -1112,6 +1123,13 @@ mod prefill_order_tests {
         assert_eq!(within(1.0 / 300.0, OPEN_PREFILL_TICK_SECS_LONE, OPEN_PREFILL_TICK_MAX_LONE), 1024, "1200 tokens round down to two chunks");
         assert_eq!(within(1.0 / 3000.0, OPEN_PREFILL_TICK_SECS_LONE, OPEN_PREFILL_TICK_MAX_LONE), 4096, "a lone 35B-A3B lane: a whole 4096-row chunk");
         assert_eq!(within(1e-6, OPEN_PREFILL_TICK_SECS_LONE, OPEN_PREFILL_TICK_MAX_LONE), 4096, "never above the lone cap");
+        let lone_max = super::lone_prefill_max;
+        assert_eq!(lone_max(None), 4096, "an engine that states no chunk: the lone cap");
+        assert_eq!(lone_max(Some(2048)), 4096, "never below the lone cap");
+        assert_eq!(lone_max(Some(16384)), 16384, "one whole engine chunk");
+        assert_eq!(lone_max(Some(65536)), super::SOLO_PREFILL_BUDGET, "at most the solo budget");
+        assert_eq!(within(1.0 / 9500.0, OPEN_PREFILL_TICK_SECS_LONE, lone_max(Some(16384))), 16384, "Qwen4-35B-A3B on an M5 Ultra: a whole 16384-row chunk");
+        assert_eq!(within(1.0 / 600.0, OPEN_PREFILL_TICK_SECS_LONE, lone_max(Some(16384))), 2048, "a slow model still bounds the tick by time");
         use super::open_prefill_tick_target as target;
         assert_eq!(target(true, false), super::OPEN_PREFILL_TICK_SECS_YIELDING, "agents alone, on an engine that yields");
         assert_eq!(target(true, true), super::OPEN_PREFILL_TICK_SECS, "a chat around: its next tokens wait out each tick");
@@ -1782,6 +1800,9 @@ pub struct Scheduler {
     tick_shape: TickShape,
     prefill_budget: u32,
     prefill_budget_fixed: bool,
+    /// The operator named a number of tokens (`--prefill-budget N`, N not 0): no tick prefills more, a lone
+    /// prompt's on an engine with a larger chunk included.
+    prefill_budget_named: bool,
     decode_round_secs: Option<f64>,
     prefill_secs_per_token: Option<f64>,
     just_retired: bool,
@@ -1956,6 +1977,7 @@ impl Scheduler {
                         opts.prefill_budget.clamp(64, PREFILL_BUDGET)
                     },
                     prefill_budget_fixed: opts.prefill_budget != 0,
+                    prefill_budget_named: opts.prefill_budget_given && opts.prefill_budget != 0,
                     decode_round_secs: None,
                     prefill_secs_per_token: None,
                     just_retired: false,
@@ -4110,10 +4132,14 @@ impl Scheduler {
                 (a, b) => a.or(b),
             };
             let lone = self.live_lanes() == 1 && self.queued() == 0;
+            // Media lanes keep the per-tick ceiling (the media run-size limit).
+            let lone_max = if self.lanes.iter().any(|l| !l.job.media.is_empty()) {
+                OPEN_PREFILL_TICK_MAX_LONE
+            } else {
+                lone_prefill_max(self.host.capabilities().read().expect("capability record").limit("prefill_chunk"))
+            };
             let cap = match spt.filter(|&t| t > 0.0 && self.prefill_rate_samples >= 2) {
-                Some(spt) if lone => {
-                    open_prefill_tick_cap_within(spt, OPEN_PREFILL_TICK_SECS_LONE, OPEN_PREFILL_TICK_MAX_LONE)
-                }
+                Some(spt) if lone => open_prefill_tick_cap_within(spt, OPEN_PREFILL_TICK_SECS_LONE, lone_max),
                 // A lone lane on an engine that has not taught the rate (one that
                 // fuses a lone prompt into its decode rounds reports no prefill
                 // phase, so it never does): a whole lone-sized chunk.
@@ -4127,7 +4153,15 @@ impl Scheduler {
                 }
                 None => 512,
             };
-            self.prefill_budget.min(cap)
+            // Past the per-tick ceiling only for a lone lane (the budget paces
+            // prefill beside decode, and there is none), and only past the
+            // default budget, or the adaptive one at its ceiling: a number the
+            // operator named bounds every tick, the default's own 4096 too.
+            if lone && cap > PREFILL_BUDGET && self.prefill_budget >= PREFILL_BUDGET && !self.prefill_budget_named {
+                cap
+            } else {
+                self.prefill_budget.min(cap)
+            }
         } else if let Some(cap) = solo_budget.filter(|&cap| cap > self.prefill_budget) {
             cap
         } else {

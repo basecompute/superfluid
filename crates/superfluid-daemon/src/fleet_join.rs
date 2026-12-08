@@ -1480,6 +1480,7 @@ fn daemon_options(opts: &NodeOptions, state: &NodeState, spec: NodeSpeculation, 
         tick_decode_budget: engine.tick_decode_budget,
         tick_target_ms: engine.tick_target_ms,
         prefill_budget: engine.prefill_budget,
+        prefill_budget_given: engine.prefill_budget_given,
         speculate: ranked.next(),
         speculate_auto: spec.auto,
         speculate_fallbacks: ranked.collect(),
@@ -2148,7 +2149,7 @@ mod tests {
         let spec = NodeSpeculation { ranked: vec!["prompt-lookup".into()], auto: false };
         let d = daemon_options(&NodeOptions { lanes: 3, ..opts.clone() }, &state, spec, "qwen");
         assert_eq!((d.max_lanes, d.park_dir.as_deref(), d.park_lossy, d.park_budget_bytes), (3, Some(Path::new("/park")), true, 3 << 30));
-        assert_eq!((d.prefill_budget, d.tick_decode_budget, d.tick_target_ms), (256, 64, 120));
+        assert_eq!((d.prefill_budget, d.prefill_budget_given, d.tick_decode_budget, d.tick_target_ms), (256, true, 64, 120));
         assert_eq!(d.speculate.as_deref(), Some("prompt-lookup"));
         assert_eq!((d.speculation.max_draft, d.speculation.throughput_gate), (Some(5), Some(false)));
         assert_eq!(d.trace_scope.model, "qwen");

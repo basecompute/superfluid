@@ -142,7 +142,7 @@ See [Sessions](../features/sessions.md).
 |---|---|---|
 | `--tick-decode-budget <N>` | 0 (`--max-batch` × 32) | Decode tokens per tick across all lanes. |
 | `--tick-target-ms <N>` | 2000 | Tick duration while every lane is busy (250 max on `llamacpp`, `mlx`). |
-| `--prefill-budget <N>` | 4096 | Prompt tokens per tick, 64-4096; `0` is adaptive. |
+| `--prefill-budget <N>` | 4096 | Prompt tokens per tick, 64-4096; `0` is adaptive. A number given bounds every tick. Not given, a prompt with nothing running beside it may take one whole engine chunk a tick where the engine prefills more than 4096 tokens in one forward. |
 | `--starvation-ticks <N>` | 8 | Ticks before a starved lane is served first; also the queue aging period. |
 | `--class-lanes <class>=N[,...]` | uncapped | Lane cap per QoS class, e.g. `background=2,agent=6`. |
 | `--http-default-qos <class>` | `agent` | Class for HTTP requests that name none. |

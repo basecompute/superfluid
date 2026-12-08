@@ -12,6 +12,8 @@ pub struct EngineFlags {
     pub kv_bits: Option<i32>,
     pub park_budget_gb: u64,
     pub prefill_budget: u32,
+    /// Whether `--prefill-budget` was given: a budget the operator named bounds every tick, 4096 included.
+    pub prefill_budget_given: bool,
     pub tick_decode_budget: u32,
     pub tick_target_ms: u32,
     pub speculation: SpeculationOptions,
@@ -27,6 +29,7 @@ impl Default for EngineFlags {
             kv_bits: None,
             park_budget_gb: 20,
             prefill_budget: crate::DaemonOptions::default().prefill_budget,
+            prefill_budget_given: false,
             tick_decode_budget: 0,
             tick_target_ms: 0,
             speculation: SpeculationOptions::default(),
@@ -69,7 +72,10 @@ impl EngineFlags {
         match flag {
             "--kv-bits" => self.kv_bits = Some(num(flag, val())?),
             "--park-budget-gb" => self.park_budget_gb = num(flag, val())?,
-            "--prefill-budget" => self.prefill_budget = num(flag, val())?,
+            "--prefill-budget" => {
+                self.prefill_budget = num(flag, val())?;
+                self.prefill_budget_given = true;
+            }
             "--tick-decode-budget" => self.tick_decode_budget = num(flag, val())?,
             "--tick-target-ms" => self.tick_target_ms = num(flag, val())?,
             "--spec-draft-tokens" => {
@@ -194,6 +200,9 @@ mod tests {
         ])
         .unwrap();
         assert_eq!((f.kv_bits, f.park_budget_gb, f.prefill_budget, f.tick_decode_budget, f.tick_target_ms), (Some(8), 4, 256, 3, 40));
+        assert!(f.prefill_budget_given && !EngineFlags::default().prefill_budget_given);
+        let same_as_default = given(&["--prefill-budget", "4096"]).unwrap();
+        assert_eq!((same_as_default.prefill_budget, same_as_default.prefill_budget_given), (EngineFlags::default().prefill_budget, true), "the default's number, named");
         let s = &f.speculation;
         assert_eq!((s.max_draft, s.adaptive, s.min_yield, s.throughput_gate, s.min_speedup), (Some(6), Some(false), Some(0.5), Some(true), Some(1.2)));
         assert_eq!(f.spec_bitexact, Some(true));

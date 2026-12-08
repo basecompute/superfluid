@@ -1004,6 +1004,12 @@ pub(crate) fn out_for(published: &str, days: u32, today: i64) -> bool {
     days == 0 || age_days(published, today).is_some_and(|age| age >= i64::from(days))
 }
 
+/// The last day a release was published on to have been out `days` days today (`2026-01-01`), as `out_for` counts
+/// them: what a runtime's adapter is asked for under a wait. None with no wait.
+pub(crate) fn published_by(days: u32) -> Option<String> {
+    (days > 0).then(|| crate::template_codec::civil_date(today() - i64::from(days)))
+}
+
 /// The release listing to read: `SUPERFLUID_RELEASES`, else GitHub's.
 pub fn listing_source() -> String {
     std::env::var(LISTING_ENV).ok().filter(|s| !s.is_empty()).unwrap_or_else(|| LISTING.to_string())
@@ -2164,10 +2170,14 @@ pub fn run(args: &[String]) -> i32 {
             }
         },
         // What a launch starts in the background when the daily read is due: the record alone, nothing printed.
-        Some("check") if args.len() == 2 && args[1] == "--record" => match check_now(&home, &catalog, crate::autoupdate::wait(&home, &|k| std::env::var(k).ok()).days, &listing_source()) {
-            Ok(_) => 0,
-            Err(_) => 1,
-        },
+        // The runtimes' newest installs are read too, under the same wait: one of them may have a release while
+        // superfluid has none.
+        Some("check") if args.len() == 2 && args[1] == "--record" => {
+            let wait = crate::autoupdate::wait(&home, &|k| std::env::var(k).ok()).days;
+            let found = check_now(&home, &catalog, wait, &listing_source());
+            crate::runtime_updates::record(&home, &catalog, wait);
+            i32::from(found.is_err())
+        }
         Some("auto-update") => crate::autoupdate::auto_update_command(&home, &args[1..].iter().map(String::as_str).collect::<Vec<_>>()),
         // What an automatic update leaves running for a package manager's copy: it runs the manager once nothing runs from the copy.
         Some("background-update") if args.len() == 1 => crate::autoupdate::background_update(&home, &exe, None),
