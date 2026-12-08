@@ -1017,8 +1017,9 @@ mod tests {
         h["speculator"] = serde_json::json!({"config": {"kind": "mtp"}});
         let t = bundle(&root, "m/Qwen4-35B-A3B-Q4.base", h.clone());
         let dirs = auto_search_dirs(&t)[..3].to_vec();
+        // A ranked drafter is `kind:path`; its file name, on Windows too, where the path has no `/`.
         let names = |ranked: Vec<String>| -> Vec<String> {
-            ranked.iter().map(|r| r.rsplit('/').next().unwrap_or(r).to_string()).collect()
+            ranked.iter().map(|r| r.rsplit(['/', '\\']).next().unwrap_or(r).to_string()).collect()
         };
         // Same shape, another model's drafter: it fits, but auto keeps the head alone.
         bundle(&root, "m/Qwen3.6-35B-A3B-DFlash2-Q4.base", drafter("dflash", "Qwen3.6-35B-A3B-DFlash2", "base_q4", 1));
