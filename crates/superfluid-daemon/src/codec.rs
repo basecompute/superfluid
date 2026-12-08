@@ -325,10 +325,24 @@ pub trait TextCodec: Send {
     /// special token the engine decodes to nothing; inside a call it is the wire's quote, so it
     /// keeps its literal text. Without it the parser cannot tell where a string ends: a file's
     /// `, however:` reads as a new argument and a `}` as the end of the call.
+    ///
+    /// GLM's `<arg_key>`, `</arg_key>`, `<arg_value>` and `</arg_value>` are the same case where
+    /// the tokenizer has them as special tokens of no text (a checkpoint's `tokenizer.json`
+    /// flags them so): they are all that separates a call's name from its keys and values, so
+    /// without them the whole body reads as one long name.
     fn tool_token_bytes(&self, token: u32) -> Vec<u8> {
         let bytes = self.token_bytes(token);
-        if bytes.is_empty() && self.tool_envelope() == ToolEnvelope::Gemma && self.marker_literal(token) == GEMMA_QUOTE_STR {
-            return GEMMA_QUOTE_STR.as_bytes().to_vec();
+        if !bytes.is_empty() {
+            return bytes;
+        }
+        let kept: &[&str] = match self.tool_envelope() {
+            ToolEnvelope::Gemma => &[GEMMA_QUOTE_STR],
+            ToolEnvelope::Glm => &GLM_ARG_MARKERS,
+            _ => return bytes,
+        };
+        let literal = self.marker_literal(token);
+        if kept.contains(&literal.as_str()) {
+            return literal.into_bytes();
         }
         bytes
     }
@@ -1431,6 +1445,8 @@ const GLM_ARG_KEY_OPEN: &str = "<arg_key>";
 const GLM_ARG_KEY_CLOSE: &str = "</arg_key>";
 const GLM_ARG_VALUE_OPEN: &str = "<arg_value>";
 const GLM_ARG_VALUE_CLOSE: &str = "</arg_value>";
+/// The markers inside a GLM call; see [`TextCodec::tool_token_bytes`].
+const GLM_ARG_MARKERS: [&str; 4] = [GLM_ARG_KEY_OPEN, GLM_ARG_KEY_CLOSE, GLM_ARG_VALUE_OPEN, GLM_ARG_VALUE_CLOSE];
 
 fn glm_value_format(schema: Option<&serde_json::Value>, params: &serde_json::Value) -> serde_json::Value {
     let any_text = serde_json::json!({ "type": "any_text" });
@@ -3307,6 +3323,68 @@ mod glm_call_tests {
         assert_eq!(el[2]["elements"][1]["content"]["json_schema"]["$defs"]["P"]["type"], "object");
         assert_eq!(el[3]["elements"][0]["value"], "<arg_key>why</arg_key>");
         assert_eq!(el[3]["elements"][1]["content"]["type"], "any_text");
+    }
+
+    #[test]
+    fn glm_argument_markers_keep_their_text_inside_a_tool_call() {
+        // Tokens 10 to 13 stand for GLM's argument markers and 9 for `<think>`: special tokens,
+        // no bytes of their own, as a checkpoint's `tokenizer.json` has them.
+        const SPECIALS: [(u32, &str); 5] = [
+            (9, "<think>"),
+            (10, GLM_ARG_KEY_OPEN),
+            (11, GLM_ARG_KEY_CLOSE),
+            (12, GLM_ARG_VALUE_OPEN),
+            (13, GLM_ARG_VALUE_CLOSE),
+        ];
+        fn special(token: u32) -> Option<&'static str> {
+            SPECIALS.iter().find(|(id, _)| *id == token).map(|(_, s)| *s)
+        }
+        struct T(ToolEnvelope);
+        impl TextCodec for T {
+            fn encode(&self, text: &str) -> Vec<u32> {
+                MockCodec.encode(text)
+            }
+            fn token_bytes(&self, token: u32) -> Vec<u8> {
+                if special(token).is_some() { Vec::new() } else { MockCodec.token_bytes(token) }
+            }
+            fn marker_literal(&self, token: u32) -> String {
+                special(token).map(String::from).unwrap_or_else(|| self.decode(&[token]))
+            }
+            fn tool_envelope(&self) -> ToolEnvelope {
+                self.0
+            }
+        }
+        let glm = T(ToolEnvelope::Glm);
+        for (id, literal) in &SPECIALS[1..] {
+            assert_eq!(glm.tool_token_bytes(*id), literal.as_bytes());
+            assert!(glm.token_bytes(*id).is_empty(), "outside a call {literal} stays silent");
+            for other in [ToolEnvelope::Json, ToolEnvelope::Gemma, ToolEnvelope::Atem, ToolEnvelope::Harmony] {
+                assert!(T(other).tool_token_bytes(*id).is_empty(), "other wires are left as they were");
+            }
+        }
+        assert!(glm.tool_token_bytes(9).is_empty(), "a special token that is not the wire's stays silent");
+        let a = MOCK_BASE + b'a' as u32;
+        assert_eq!(glm.tool_token_bytes(a), b"a");
+
+        // The call of issue #231: `read` with arguments `i` and `path`.
+        let mut body: Vec<u32> = MockCodec.encode("read");
+        for (key, value) in [("i", "read"), ("path", "deploy/sunshine.py:300-320")] {
+            body.push(10);
+            body.extend(MockCodec.encode(key));
+            body.extend([11, 12]);
+            body.extend(MockCodec.encode(value));
+            body.push(13);
+        }
+        let text = |bytes: &dyn Fn(u32) -> Vec<u8>| String::from_utf8(body.iter().flat_map(|&t| bytes(t)).collect()).unwrap();
+        // With the markers gone the whole body is a name, the tool the client is told does not exist.
+        let run_together = text(&|t| glm.token_bytes(t));
+        assert_eq!(run_together, "readireadpathdeploy/sunshine.py:300-320");
+        assert_eq!(parse_glm_tool_call(&run_together, None), Some((run_together.clone(), "{}".to_string())));
+        // With them kept it is the call the model wrote.
+        let (name, args) = parse_glm_tool_call(&text(&|t| glm.tool_token_bytes(t)), None).unwrap();
+        assert_eq!(name, "read");
+        let args: serde_json::Value = serde_json::from_str(&args).unwrap();
+        assert_eq!(args, serde_json::json!({"i": "read", "path": "deploy/sunshine.py:300-320"}));
     }
 
     #[test]
