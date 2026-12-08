@@ -481,7 +481,7 @@ pub fn run(args: &[String], embedding: &Embedding) {
         // SERVE-FLAGS-END
     }
     let kv_bits_arg = engine.kv_bits;
-    let (park_budget_gb, prefill_budget) = (engine.park_budget_gb, engine.prefill_budget);
+    let (park_budget_gb, prefill_budget, prefill_budget_given) = (engine.park_budget_gb, engine.prefill_budget, engine.prefill_budget_given);
     let (tick_decode_budget, tick_target_ms) = (engine.tick_decode_budget, engine.tick_target_ms);
     let speculation = engine.speculation.clone();
     let env_key = std::env::var(superfluid_daemon::keypolicy::API_KEY_ENV).ok().filter(|k| !k.is_empty());
@@ -1485,6 +1485,7 @@ pub fn run(args: &[String], embedding: &Embedding) {
                 tick_target_ms,
                 runtime_id: Some(runtime.id.name()),
                 prefill_budget,
+                prefill_budget_given,
                 agent_starvation_ticks: starvation_ticks,
                 class_lanes,
                 pressure_high_pct: if pressure_high > 0 { pressure_high } else { 85 },
@@ -1583,6 +1584,7 @@ pub fn run(args: &[String], embedding: &Embedding) {
             tick_decode_budget,
             tick_target_ms,
             prefill_budget,
+            prefill_budget_given,
             starvation_ticks,
             class_lanes,
             os_pressure,
@@ -1852,6 +1854,7 @@ struct ModelBuildCfg {
     tick_decode_budget: u32,
     tick_target_ms: u32,
     prefill_budget: u32,
+    prefill_budget_given: bool,
     starvation_ticks: u32,
     class_lanes: [usize; 4],
     os_pressure: bool,
@@ -2269,6 +2272,7 @@ fn build_loaded_daemon(
             tick_decode_budget: cfg.tick_decode_budget,
             tick_target_ms: cfg.tick_target_ms,
             prefill_budget: cfg.prefill_budget,
+            prefill_budget_given: cfg.prefill_budget_given,
             agent_starvation_ticks: cfg.starvation_ticks,
             class_lanes: cfg.class_lanes,
             pressure_high_pct: cfg.pressure_high_pct,
