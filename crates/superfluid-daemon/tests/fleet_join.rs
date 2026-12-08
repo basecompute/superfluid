@@ -48,6 +48,8 @@ fn join(head: String, identity: &'static str, lanes: u32) {
     }
 }
 
+/// Polls until `ok`. A node counts in `load()` from the moment the head lists it, which is before
+/// it is up and can be placed on: a wait for a node to use asks for `status()[i].up` too.
 fn wait_for(what: &str, mut ok: impl FnMut() -> bool) {
     let deadline = Instant::now() + Duration::from_secs(10);
     while !ok() {
@@ -68,7 +70,7 @@ fn a_node_that_dials_in_is_adopted_and_serves_a_session() {
     assert!(manager.load().is_empty(), "no node yet");
 
     join(head_addr.clone(), "box-a", 1);
-    wait_for("the node joined", || manager.load().len() == 1);
+    wait_for("the node joined", || manager.load().len() == 1 && manager.status()[0].up);
     let report = manager.probe();
     assert_eq!(report.len(), 1);
     let node = report[0].as_ref().expect("the joined node answers");
@@ -85,7 +87,7 @@ fn a_node_that_dials_in_is_adopted_and_serves_a_session() {
     manager.finish(1);
 
     join(head_addr, "box-b", 1);
-    wait_for("a second node joined", || manager.load().len() == 2);
+    wait_for("a second node joined", || manager.load().len() == 2 && manager.status().iter().all(|n| n.up));
 }
 
 #[test]
@@ -98,7 +100,7 @@ fn a_node_dials_once_per_lane_and_serves_that_many_at_once() {
     let models = HeadModels::fixed(Arc::clone(&m), vec!["mock".into()]);
     std::thread::spawn(move || accept_nodes(listener, m, TOKEN.to_vec(), models));
     join(head_addr, "box-c", 3);
-    wait_for("three connections", || manager.load().len() == 1 && manager.connections(0) == 3);
+    wait_for("three connections", || manager.load().len() == 1 && manager.status()[0].up && manager.connections(0) == 3);
     let params = GenParams::default();
     let prompts: Vec<Vec<u32>> = (0..3).map(|k| (100 * k..100 * k + 24).collect()).collect();
     for (k, p) in prompts.iter().enumerate() {
@@ -184,7 +186,7 @@ fn a_joined_node_keeps_a_connection_for_short_calls_when_its_head_asks() {
     }
     asked.recv_timeout(Duration::from_secs(10)).expect("the head asks for a connection for short calls");
     keep_dialing(head_addr, node.connection());
-    wait_for("both lanes' connections", || manager.load().len() == 1 && manager.connections(0) == 2);
+    wait_for("both lanes' connections", || manager.load().len() == 1 && manager.status()[0].up && manager.connections(0) == 2);
 
     // Both lanes generating, a state operation does not wait for either to end.
     let params = GenParams::default();
@@ -227,7 +229,7 @@ fn a_session_goes_to_a_joined_nodes_idle_lane_rather_than_wait_behind_a_generati
     for _ in 0..2 {
         keep_dialing(head_addr.clone(), node.connection());
     }
-    wait_for("both lanes' connections", || manager.load().len() == 1 && manager.connections(0) == 2);
+    wait_for("both lanes' connections", || manager.load().len() == 1 && manager.status()[0].up && manager.connections(0) == 2);
 
     // A long generation holds one lane; short ones come and go on the other. Lanes taken in
     // turn would put the second short one behind the long one.
@@ -474,7 +476,7 @@ fn a_head_reports_what_its_nodes_schedulers_count_per_node_and_summed() {
     for _ in 0..2 {
         keep_dialing(head_addr.clone(), node.connection());
     }
-    wait_for("the node joined", || manager.load().len() == 1);
+    wait_for("both lanes' connections", || manager.load().len() == 1 && manager.status()[0].up && manager.connections(0) == 2);
 
     let mut prompt = Vec::new();
     for _ in 0..8 {
