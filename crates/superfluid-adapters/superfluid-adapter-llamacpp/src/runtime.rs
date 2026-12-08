@@ -1600,8 +1600,12 @@ impl RuntimePrimitives for LlamaRuntime {
                 return Err(PrimError::Fatal);
             }
         } else if len > 0 {
+            // A whole sequence is copied as [0, end): the hybrid memory with an
+            // indexer cache (qwen4exp) copies only whole sequences and aborts the
+            // process on any other range, [0, len) included.
+            let end = if len == src_len { -1 } else { len as sys::llama_pos };
             // SAFETY: mem is live; [0, len) is within the source.
-            unsafe { sys::llama_memory_seq_cp(self.mem, s, d, 0, len as sys::llama_pos) };
+            unsafe { sys::llama_memory_seq_cp(self.mem, s, d, 0, end) };
         }
         let shares = !self.streams && len > 0;
         let st = self.seqs.get_mut(&dst).expect("checked");
