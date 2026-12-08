@@ -1800,6 +1800,9 @@ pub struct Scheduler {
     tick_shape: TickShape,
     prefill_budget: u32,
     prefill_budget_fixed: bool,
+    /// The operator named a number of tokens (`--prefill-budget N`, N not 0): no tick prefills more, a lone
+    /// prompt's on an engine with a larger chunk included.
+    prefill_budget_named: bool,
     decode_round_secs: Option<f64>,
     prefill_secs_per_token: Option<f64>,
     just_retired: bool,
@@ -1974,6 +1977,7 @@ impl Scheduler {
                         opts.prefill_budget.clamp(64, PREFILL_BUDGET)
                     },
                     prefill_budget_fixed: opts.prefill_budget != 0,
+                    prefill_budget_named: opts.prefill_budget_given && opts.prefill_budget != 0,
                     decode_round_secs: None,
                     prefill_secs_per_token: None,
                     just_retired: false,
@@ -4150,9 +4154,10 @@ impl Scheduler {
                 None => 512,
             };
             // Past the per-tick ceiling only for a lone lane (the budget paces
-            // prefill beside decode, and there is none), and not under a
-            // budget set below it.
-            if lone && cap > PREFILL_BUDGET && self.prefill_budget >= PREFILL_BUDGET {
+            // prefill beside decode, and there is none), and only past the
+            // default budget, or the adaptive one at its ceiling: a number the
+            // operator named bounds every tick, the default's own 4096 too.
+            if lone && cap > PREFILL_BUDGET && self.prefill_budget >= PREFILL_BUDGET && !self.prefill_budget_named {
                 cap
             } else {
                 self.prefill_budget.min(cap)
