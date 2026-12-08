@@ -744,7 +744,7 @@ fn usage(rt: &dyn Runtime, name: &str, why: &str) -> ! {
     eprintln!("{name}: {why}");
     eprintln!(
         "usage: {name} check [--model <path>]{flags}{options}\n       {name} version{flags}\n       \
-         {name} plan [--version V] [--backend B] [--from <url|path>] [--sha256 H] [--untested]\n       \
+         {name} plan [--version V] [--backend B] [--from <url|path>] [--sha256 H] [--published-by YYYY-MM-DD] [--untested]\n       \
          {name} install --into <dir> --plan <json>\n       \
          {name} pull <org/model[:tag]> [--offline] [--<option> [value]]...\n       \
          {name} --frames-fd N --fd-channel-fd M --model <path> [--max-context N] [--max-batch N]{flags}{options}"

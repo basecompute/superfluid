@@ -359,6 +359,10 @@ pub struct Request {
     pub from: Option<String>,
     pub sha256: Option<String>,
     pub untested: bool,
+    /// With no version named, the newest release published on or before this day (`2026-01-01`), for an adapter that
+    /// reads a release listing: what an automatic update asks under a wait. A version in the adapter's own recipe came
+    /// with the superfluid that carries it, and is not held by this.
+    pub published_by: Option<String>,
 }
 
 impl Request {
@@ -372,6 +376,7 @@ impl Request {
                 "--backend" => r.backend = Some(value()?.to_ascii_lowercase()),
                 "--from" => r.from = Some(value()?),
                 "--sha256" => r.sha256 = Some(value()?.to_ascii_lowercase()),
+                "--published-by" => r.published_by = Some(value()?),
                 "--untested" => r.untested = true,
                 other => return Err(format!("unknown flag {other}")),
             }
@@ -381,7 +386,14 @@ impl Request {
 
     pub fn to_args(&self) -> Vec<String> {
         let mut a = Vec::new();
-        for (flag, v) in [("--version", &self.version), ("--backend", &self.backend), ("--from", &self.from), ("--sha256", &self.sha256)] {
+        let named = [
+            ("--version", &self.version),
+            ("--backend", &self.backend),
+            ("--from", &self.from),
+            ("--sha256", &self.sha256),
+            ("--published-by", &self.published_by),
+        ];
+        for (flag, v) in named {
             if let Some(v) = v {
                 a.push(flag.to_string());
                 a.push(v.clone());
@@ -1203,6 +1215,9 @@ mod tests {
     fn a_request_reads_back_from_its_flags() {
         let r = Request { version: Some("b11284".into()), backend: Some("vulkan".into()), untested: true, ..Request::default() };
         assert_eq!(Request::parse(&r.to_args()).unwrap(), r);
+        let waited = Request { backend: Some("metal".into()), published_by: Some("2026-01-01".into()), ..Request::default() };
+        assert_eq!(waited.to_args(), ["--backend", "metal", "--published-by", "2026-01-01"]);
+        assert_eq!(Request::parse(&waited.to_args()).unwrap(), waited);
         assert_eq!(Request::parse(&["--backend".into(), "CUDA".into()]).unwrap().backend.as_deref(), Some("cuda"));
         assert!(Request::parse(&["--versions".into(), "x".into()]).unwrap_err().contains("unknown flag"));
     }
