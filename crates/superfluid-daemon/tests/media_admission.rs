@@ -112,6 +112,21 @@ impl Decoding {
         inside.windows(2).map(|w| w[1] - w[0]).max().unwrap_or(to - from)
     }
 
+    /// Waits for its next event, however long that tick takes. A lane decoding
+    /// alone is granted a full tick of rounds, and the mock's rounds cost CPU
+    /// time that grows with the lane: 60 ms a tick on a laptop by the time a
+    /// test's requests are done, many times that on a small runner. A lane
+    /// that has ended fails at once.
+    fn next_event(&self, what: &str) {
+        let seen = self.events.lock().unwrap().len();
+        let t0 = Instant::now();
+        while self.events.lock().unwrap().len() == seen {
+            assert!(!self.join.is_finished(), "{what}: it has ended");
+            assert!(t0.elapsed() < Duration::from_secs(30), "{what}: no event from it in 30 s");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
     fn stop(self, d: &Daemon) {
         d.cancel_registry().cancel(self.session);
         self.join.join().unwrap();
@@ -169,9 +184,7 @@ fn an_image_that_fails_to_encode_fails_its_own_request_and_releases_the_rest() {
     assert!(err.contains("media encode/bind failed"), "{err}");
     let good = image_session(&d, &images(2, "good"));
     assert_eq!(d.generate(good, 4).unwrap().tokens_generated, 4);
-    let ev = running.events.lock().unwrap().len();
-    std::thread::sleep(Duration::from_millis(50));
-    assert!(running.events.lock().unwrap().len() > ev, "the decoding lane ran on through both");
+    running.next_event("the decoding lane ran on through both");
     running.stop(&d);
 }
 
