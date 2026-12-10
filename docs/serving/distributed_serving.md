@@ -48,7 +48,7 @@ On Windows, other machines reach a head (its `--fleet-listen` and `--http` ports
 | `--kv-bits <0\|4\|8\|16\|84>` | 0 (auto) | KV cache precision, on runtimes that take it (`basert`); the window is sized with it |
 | `--<runtime>-<name> <value>` | | a knob of that runtime, checked against what it declares, as `serve` takes it (`superfluid runtime options <id>` lists them) |
 | `--prefill-budget`, `--tick-decode-budget`, `--tick-target-ms` | as `serve` | the node's scheduler budgets per tick |
-| `--spec-draft-tokens`, `--[no-]spec-adaptive`, `--spec-min-yield`, `--spec-yield-rounds`, `--[no-]spec-throughput-gate`, `--spec-gate-probe-tokens`, `--spec-min-speedup`, `--spec-gate-reprobe`, `--spec-gate-reprobe-max`, `--dspark-confidence`, `--[no-]spec-bitexact` | as `serve` | tune the node's speculation ([Speculative decoding](../features/speculative_decoding.md)) |
+| `--spec-draft-tokens`, `--[no-]spec-adaptive`, `--spec-min-yield`, `--spec-yield-rounds`, `--[no-]spec-throughput-gate`, `--spec-gate-probe-tokens`, `--spec-min-speedup`, `--spec-gate-reprobe`, `--spec-gate-reprobe-max`, `--dspark-confidence`, `--[no-]spec-bitexact`, `--[no-]spec-deterministic` | as `serve` | tune the node's speculation ([Speculative decoding](../features/speculative_decoding.md)) |
 | `--otlp-endpoint <url>`, and `--otlp-header`, `--otlp-service-name`, `--otlp-filter`, `--otlp-queue`, `--otlp-batch-ms`, `--otlp-timeout-ms` | off | push the node's operational traces (never content) to an OTLP/HTTP collector, as `serve` does |
 | `--log-format <text\|json>` | `text` | `json`: every stderr line is one JSON event, for a program that runs the node ([Start-up events](events.md)) |
 
@@ -97,7 +97,7 @@ superfluid-noded: node 'box-a' serving 'basecompute/Qwen3.8-27B' on 100.64.0.2:8
 | `--kv-bits <0\|4\|8\|16\|84>` | 0 (auto) | KV cache precision, on runtimes that take it (`basert`); the window is sized with it |
 | `--<runtime>-<name> <value>` | | a knob of that runtime, checked against what it declares, as `serve` takes it (`superfluid runtime options <id>` lists them) |
 | `--prefill-budget`, `--tick-decode-budget`, `--tick-target-ms` | as `serve` | the node's scheduler budgets per tick |
-| `--spec-draft-tokens`, `--[no-]spec-adaptive`, `--spec-min-yield`, `--spec-yield-rounds`, `--[no-]spec-throughput-gate`, `--spec-gate-probe-tokens`, `--spec-min-speedup`, `--spec-gate-reprobe`, `--spec-gate-reprobe-max`, `--dspark-confidence`, `--[no-]spec-bitexact` | as `serve` | tune the node's speculation ([Speculative decoding](../features/speculative_decoding.md)) |
+| `--spec-draft-tokens`, `--[no-]spec-adaptive`, `--spec-min-yield`, `--spec-yield-rounds`, `--[no-]spec-throughput-gate`, `--spec-gate-probe-tokens`, `--spec-min-speedup`, `--spec-gate-reprobe`, `--spec-gate-reprobe-max`, `--dspark-confidence`, `--[no-]spec-bitexact`, `--[no-]spec-deterministic` | as `serve` | tune the node's speculation ([Speculative decoding](../features/speculative_decoding.md)) |
 | `--otlp-endpoint <url>`, and `--otlp-header`, `--otlp-service-name`, `--otlp-filter`, `--otlp-queue`, `--otlp-batch-ms`, `--otlp-timeout-ms` | off | push the node's operational traces (never content) to an OTLP/HTTP collector, as `serve` does |
 | `--auth-file <path>` | `$SUPERFLUID_HOME/fleet/token` | the fleet token; with it the link is encrypted and both ends are checked |
 | `--insecure-no-auth` | off | accept any peer on a non-loopback address |

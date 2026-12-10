@@ -97,7 +97,7 @@ Options:
   --spec-draft-tokens <N>, --[no-]spec-adaptive, --spec-min-yield <F>,
   --spec-yield-rounds <N>, --[no-]spec-throughput-gate, --spec-gate-probe-tokens <N>,
   --spec-min-speedup <F>, --spec-gate-reprobe <N>, --spec-gate-reprobe-max <N>,
-  --dspark-confidence <F>, --[no-]spec-bitexact
+  --dspark-confidence <F>, --[no-]spec-bitexact, --[no-]spec-deterministic
                           Tune speculation, as `serve` takes them
   --otlp-endpoint <url>   Push this node's operational traces (never content) to an
                           OTLP/HTTP collector; --otlp-header, --otlp-service-name,
@@ -1356,7 +1356,7 @@ pub fn load_nodes(models: &[String], opts: &NodeOptions, state: &NodeState) -> R
         },
     };
     let ctx = ctx.max(512);
-    opts.engine.export_spec_bitexact();
+    opts.engine.export_spec_env();
     let mut loaded_nodes = Vec::with_capacity(planned.len());
     for (i, p) in planned.into_iter().enumerate() {
         let Planned { path, model_name, pulled, runtime, spec } = p;
