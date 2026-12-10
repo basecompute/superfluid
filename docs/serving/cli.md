@@ -173,6 +173,7 @@ See [Scheduling](../features/scheduling.md).
 | `--spec-max-temperature <F>` | none | Cap a temperature that comes from the model's default while speculating. |
 | `--dspark-confidence <F>` | engine default | DSpark confidence threshold. |
 | `--spec-bitexact` / `--no-spec-bitexact` | off | Make speculative and plain decoding bit-exact (slower). |
+| `--spec-deterministic` / `--no-spec-deterministic` | engine default | Keep, or give up, the fixed repeatable rounds the engine pins a strategy to (a DFlash 2 drafter on a Qwen4 model). Pinned, the adaptive depth and the speed gates are off whatever their flags say. |
 
 See [Speculative decoding](../features/speculative_decoding.md).
 

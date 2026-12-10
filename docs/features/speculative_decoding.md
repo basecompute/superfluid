@@ -57,6 +57,8 @@ The hub catalog is fetched from `https://raw.githubusercontent.com/basecompute/b
 
 Speculation is usually a low-concurrency win that can invert under load; the gates keep their verdicts per lane count. All flags are in the [CLI reference](../serving/cli.md#speculative-decoding).
 
+The engine pins some strategies to fixed rounds so that the same greedy request gives the same text on every run: a DFlash 2 drafter on a Qwen4 model drafts its whole block each round, and the adaptive depth, the throughput gate and the per-request price gate are off whatever `--spec-adaptive`, `--spec-throughput-gate` and `--spec-min-speedup` say (each decides from measured times, so each changes the rows a round verifies from run to run). The yield floor stays. `--no-spec-deterministic` gives the adaptive policy back, a little faster and no longer repeatable; `--spec-deterministic` keeps the pinned rounds over a `BASERTD_SPEC_DETERMINISTIC=0` in the environment. Neither changes any other strategy or model. Repeatable is not bit-exact: for output equal to plain decoding's use `--spec-bitexact`.
+
 Default draft depth: `mtp-head` lets the engine choose (3; 1 on GLM-DSA), `eagle3` 2, `dflash`/`dspark` the drafter's block width, `prompt-lookup` and `draft-model` 4.
 
 ## Interactions
