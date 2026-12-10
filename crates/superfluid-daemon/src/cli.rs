@@ -126,6 +126,7 @@ pub const SERVE: &[Group] = &[
             f("--spec-max-temperature", Some("<F>"), "none", "Cap a model-default temperature on a speculating model."),
             f("--dspark-confidence", Some("<F>"), "engine's", "The DSpark drafter's confidence threshold."),
             f("--spec-bitexact", None, "off", "Make speculated and plain decoding bit-exact. --no-spec-bitexact turns it off."),
+            f("--spec-deterministic", None, "engine's", "Keep the fixed, repeatable rounds the engine pins a strategy to (a DFlash 2 drafter on Qwen4). --no-spec-deterministic gives the adaptive depth and the speed gates back."),
         ],
     },
     Group {
@@ -181,6 +182,7 @@ const SERVE_ALIASES: &[(&str, Option<&str>)] = &[
     ("--no-spec-adaptive", None),
     ("--no-spec-throughput-gate", None),
     ("--no-spec-bitexact", None),
+    ("--no-spec-deterministic", None),
     ("--no-tui", None),
     ("-v", None),
     ("--help", None),

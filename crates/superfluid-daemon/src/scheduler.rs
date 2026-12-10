@@ -841,6 +841,11 @@ fn proposal_config(id: &str, opts: &crate::SpeculationOptions) -> String {
         u8::from(throughput_gate),
         u8::from(bitexact),
     );
+    // The engine's repeatable-rounds switch, only when it was given (`--[no-]spec-deterministic`
+    // or the variable itself): a strategy the engine pins runs other rounds than the same one
+    // unpinned, so the two are not one configuration. Not given, the string is as it was.
+    let deterministic = std::env::var(crate::engine_flags::SPEC_DETERMINISTIC_ENV).ok();
+    cfg.push_str(&deterministic_key(deterministic.as_deref()));
     if id == "dspark" {
         let confidence = opts.dspark_confidence.or_else(|| {
             std::env::var("SUPERFLUID_DSPARK_CONFIDENCE")
@@ -853,6 +858,15 @@ fn proposal_config(id: &str, opts: &crate::SpeculationOptions) -> String {
         }
     }
     cfg
+}
+
+/// The proposal configuration's key for the engine's repeatable-rounds switch as its environment
+/// holds it (`raw`): empty when it was not given.
+fn deterministic_key(raw: Option<&str>) -> String {
+    match crate::engine_flags::spec_deterministic_given(raw) {
+        Some(on) => format!(",deterministic={}", u8::from(on)),
+        None => String::new(),
+    }
 }
 
 fn prefill_tick_cap(secs_per_token: f64, lone: bool) -> u32 {
@@ -1360,6 +1374,16 @@ mod speculation_config_tests {
         );
         assert!(cfg.starts_with("max_draft=1,"));
         assert!(!cfg.contains("confidence="));
+    }
+
+    #[test]
+    fn the_deterministic_switch_is_part_of_the_proposal_only_when_given() {
+        // Not given, a strategy's configuration (and so its identity) is what it was before the flag.
+        assert_eq!(crate::scheduler::deterministic_key(None), "");
+        assert_eq!(crate::scheduler::deterministic_key(Some("")), "");
+        // Given, the pinned strategy and the unpinned one are two configurations.
+        assert_eq!(crate::scheduler::deterministic_key(Some("0")), ",deterministic=0");
+        assert_eq!(crate::scheduler::deterministic_key(Some("1")), ",deterministic=1");
     }
 }
 

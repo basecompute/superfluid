@@ -918,7 +918,7 @@ pub fn run(args: &[String], embedding: &Embedding) {
         speculate = Some(format!("{kind}:{}", path.display()));
     }
     eprintln!("superfluid: runtime {} serves {} ({})", runtime.id.name(), model.display(), describe_worker(&runtime));
-    engine.export_spec_bitexact();
+    engine.export_spec_env();
     let directive = speculation_for(speculate.as_deref(), &runtime.static_capabilities(), &model, runtime.id.name());
     let speculate_auto = directive.map(str::trim) == Some("auto");
     let resolved = directive.map(|d| {

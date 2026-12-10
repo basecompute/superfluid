@@ -18,6 +18,8 @@ pub struct EngineFlags {
     pub tick_target_ms: u32,
     pub speculation: SpeculationOptions,
     pub spec_bitexact: Option<bool>,
+    /// `--spec-deterministic` / `--no-spec-deterministic`, as given; `None` leaves the engine's own default.
+    pub spec_deterministic: Option<bool>,
     pub otlp_endpoint: Option<String>,
     /// The rest of the trace exporter's settings (`--otlp-header`, `--otlp-filter`, ...).
     pub otlp: OtlpConfig,
@@ -34,10 +36,25 @@ impl Default for EngineFlags {
             tick_target_ms: 0,
             speculation: SpeculationOptions::default(),
             spec_bitexact: None,
+            spec_deterministic: None,
             otlp_endpoint: None,
             otlp: OtlpConfig::default(),
         }
     }
+}
+
+/// The engine's switch for a strategy it pins to fixed, repeatable rounds (a DFlash 2 drafter on a
+/// Qwen4 target, where it is on unless this says 0): `--spec-deterministic` / `--no-spec-deterministic`.
+pub const SPEC_DETERMINISTIC_ENV: &str = "BASERTD_SPEC_DETERMINISTIC";
+
+/// The engine's switch as it reads it (`raw`, its environment's value): `None` when unset or
+/// empty, which leaves the engine's default; otherwise on unless the value's leading number is 0
+/// (C's `atoi`, so a value that is not a number is 0 too).
+pub fn spec_deterministic_given(raw: Option<&str>) -> Option<bool> {
+    let raw = raw.filter(|v| !v.is_empty())?.trim_start();
+    let digits = raw.strip_prefix(['+', '-']).unwrap_or(raw);
+    let lead: String = digits.chars().take_while(char::is_ascii_digit).collect();
+    Some(lead.parse::<u64>().map_or(lead.len() > 19, |n| n != 0))
 }
 
 /// Why a flag was refused: one not written as it takes (a usage error, which `serve` follows with
@@ -122,6 +139,8 @@ impl EngineFlags {
             }
             "--spec-bitexact" => self.spec_bitexact = Some(true),
             "--no-spec-bitexact" => self.spec_bitexact = Some(false),
+            "--spec-deterministic" => self.spec_deterministic = Some(true),
+            "--no-spec-deterministic" => self.spec_deterministic = Some(false),
             "--otlp-endpoint" => self.otlp_endpoint = Some(val()),
             "--otlp-header" => {
                 let kv = val();
@@ -151,11 +170,27 @@ impl EngineFlags {
         }
     }
 
-    /// Tells the engine about to start whether speculation keeps its output bit-exact
-    /// (`--spec-bitexact`), as it reads it: from this process's environment, which a worker takes.
-    pub fn export_spec_bitexact(&self) {
+    /// What the engine about to start reads from its environment for these flags: whether
+    /// speculation keeps its output bit-exact (`--spec-bitexact`), and whether a strategy the engine
+    /// pins to fixed, repeatable rounds stays pinned (`--spec-deterministic`). A flag not given sets
+    /// nothing, so a value the operator exported stands.
+    pub fn spec_env(&self) -> Vec<(&'static str, &'static str)> {
+        let bit = |on: bool| if on { "1" } else { "0" };
+        let mut env = Vec::new();
         if let Some(on) = self.spec_bitexact {
-            std::env::set_var("BASERT_SPEC_BITEXACT", if on { "1" } else { "0" });
+            env.push(("BASERT_SPEC_BITEXACT", bit(on)));
+        }
+        if let Some(on) = self.spec_deterministic {
+            env.push((SPEC_DETERMINISTIC_ENV, bit(on)));
+        }
+        env
+    }
+
+    /// Tells the engine about to start what [`EngineFlags::spec_env`] holds, as it reads it: from
+    /// this process's environment, which a worker takes.
+    pub fn export_spec_env(&self) {
+        for (key, value) in self.spec_env() {
+            std::env::set_var(key, value);
         }
     }
 
@@ -191,11 +226,31 @@ mod tests {
     }
 
     #[test]
+    fn the_deterministic_switch_reads_as_the_engine_reads_it() {
+        // The engine: on unless the value's leading number is 0 (atoi), so a word is 0 too.
+        for (raw, want) in [
+            (None, None),
+            (Some(""), None),
+            (Some("  "), Some(false)),
+            (Some("0"), Some(false)),
+            (Some(" 0 "), Some(false)),
+            (Some("off"), Some(false)),
+            (Some("00"), Some(false)),
+            (Some("1"), Some(true)),
+            (Some("2"), Some(true)),
+            (Some("-1"), Some(true)),
+            (Some("1x"), Some(true)),
+        ] {
+            assert_eq!(spec_deterministic_given(raw), want, "{raw:?}");
+        }
+    }
+
+    #[test]
     fn each_flag_lands_where_serve_puts_it() {
         let f = given(&[
             "--kv-bits", "8", "--park-budget-gb", "4", "--prefill-budget", "256", "--tick-decode-budget", "3",
             "--tick-target-ms", "40", "--spec-draft-tokens", "6", "--no-spec-adaptive", "--spec-min-yield", "0.5",
-            "--spec-throughput-gate", "--spec-min-speedup", "1.2", "--spec-bitexact", "--otlp-endpoint",
+            "--spec-throughput-gate", "--spec-min-speedup", "1.2", "--spec-bitexact", "--no-spec-deterministic", "--otlp-endpoint",
             "http://127.0.0.1:4318", "--otlp-header", "k = v", "--otlp-batch-ms", "250",
         ])
         .unwrap();
@@ -206,6 +261,10 @@ mod tests {
         let s = &f.speculation;
         assert_eq!((s.max_draft, s.adaptive, s.min_yield, s.throughput_gate, s.min_speedup), (Some(6), Some(false), Some(0.5), Some(true), Some(1.2)));
         assert_eq!(f.spec_bitexact, Some(true));
+        assert_eq!(f.spec_deterministic, Some(false));
+        assert_eq!(f.spec_env(), [("BASERT_SPEC_BITEXACT", "1"), ("BASERTD_SPEC_DETERMINISTIC", "0")], "what the engine reads of the two");
+        assert!(EngineFlags::default().spec_env().is_empty(), "a flag not given sets nothing: an exported value stands");
+        assert_eq!(given(&["--spec-deterministic"]).unwrap().spec_env(), [("BASERTD_SPEC_DETERMINISTIC", "1")]);
         assert_eq!(f.otlp.headers, vec![("k".to_string(), "v".to_string())]);
         assert_eq!(f.otlp.interval, std::time::Duration::from_millis(250));
         assert_eq!(f.otlp_traces().unwrap().map(|c| c.endpoint).as_deref(), Some("http://127.0.0.1:4318"));

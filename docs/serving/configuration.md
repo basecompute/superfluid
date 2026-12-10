@@ -59,6 +59,7 @@ Each `--spec-*` flag, when absent, falls back to a variable, then to a constant.
 | `SUPERFLUID_SPEC_GATE_REPROBE_MAX` | `--spec-gate-reprobe-max` | 1024 |
 | `SUPERFLUID_DSPARK_CONFIDENCE` | `--dspark-confidence` | engine default |
 | `BASERT_SPEC_BITEXACT` | `--spec-bitexact` | 0 |
+| `BASERTD_SPEC_DETERMINISTIC` | `--spec-deterministic` | engine default |
 
 ### Debugging
 
