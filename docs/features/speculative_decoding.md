@@ -69,7 +69,7 @@ Default draft depth: `mtp-head` lets the engine choose (3; 1 on GLM-DSA), `eagle
 
 ## Interactions
 
-- **Exactness.** Greedy output with speculation equals greedy output without. Sampled output follows the same distribution, but seeded sampled text can differ.
+- **Exactness.** Greedy output with speculation equals greedy output without. The exception is a DFlash 2 drafter on a Qwen4 target, whose greedy text is repeatable but is plain decoding's only under `--spec-bitexact` (the limits under [Gates](#gates)). Sampled output follows the same distribution, but seeded sampled text can differ.
 - **Grammars, `logit_bias`, `logprobs`.** These lanes never speculate.
 - **Penalties.** Allowed, but drafters predict the unpenalized distribution, so acceptance drops.
 - **Temperature.** A flat distribution rejects most drafts. `--spec-max-temperature` caps a temperature that came from the model's default (never one a caller or `--temperature` set).
