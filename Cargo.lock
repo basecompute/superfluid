@@ -2021,6 +2021,7 @@ dependencies = [
  "superfluid-proto",
  "superfluid-shm",
  "superfluid-worker",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
