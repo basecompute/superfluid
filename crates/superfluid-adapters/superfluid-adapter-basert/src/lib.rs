@@ -172,7 +172,7 @@ impl Runtime for Basert {
                     total: if superfluid_adapter_kit::install::hf_offline() {
                         None
                     } else {
-                        expected_bytes(&tool, id, variant, pull.option("file").flatten(), pull.option("revision").flatten())
+                        expected_bytes(&tool, &args, id, variant, pull.option("file").flatten(), pull.option("revision").flatten())
                     },
                 };
                 superfluid_adapter_kit::progress::watched(Some(watch), || {
@@ -254,11 +254,29 @@ fn staging_dir(id: &str) -> std::path::PathBuf {
 
 /// What a pull of `id` fetches, in bytes, for its progress bar: a catalog model's `.base` as
 /// `basert list --remote` sizes it, or a raw Hub repository's weights as the Hub lists them.
-/// Best effort: a listing that fails leaves the bar without a total.
-fn expected_bytes(tool: &std::path::Path, id: &str, variant: Option<&str>, file: Option<&str>, revision: Option<&str>) -> Option<u64> {
-    let remote = std::process::Command::new(tool).args(["list", "--remote", "--json"]).output().ok().filter(|o| o.status.success());
-    if let Some(bytes) = remote.and_then(|o| catalog_size(&String::from_utf8_lossy(&o.stdout), id, variant, file)) {
-        return Some(bytes);
+/// `args` are what follows `basert pull` for it. Which of a catalog id's variants a pull takes
+/// is basert's call (the bundle of the machine's own backend before the one for every backend,
+/// of the width `--target` names or else q4), so basert is asked: the variant its plan names is
+/// the one sized. Best effort: a listing that fails leaves the bar without a total.
+fn expected_bytes(
+    tool: &std::path::Path,
+    args: &[String],
+    id: &str,
+    variant: Option<&str>,
+    file: Option<&str>,
+    revision: Option<&str>,
+) -> Option<u64> {
+    let said = |basert: &mut std::process::Command| basert.output().ok().filter(|o| o.status.success()).map(|o| String::from_utf8_lossy(&o.stdout).into_owned());
+    if let Some(remote) = said(std::process::Command::new(tool).args(["list", "--remote", "--json"])) {
+        // a file named is the file; an id the catalog does not hold has no variant to ask after
+        let planned = (file.is_none() && catalog_holds(&remote, id))
+            .then(|| said(std::process::Command::new(tool).arg("pull").args(args).arg("--dry-run")))
+            .flatten()
+            .and_then(|plan| planned_variant(&plan, id));
+        let by_plan = planned.and_then(|planned| catalog_size(&remote, id, Some(&planned), None));
+        if let Some(bytes) = by_plan.or_else(|| catalog_size(&remote, id, variant, file)) {
+            return Some(bytes);
+        }
     }
     let listing = superfluid_adapter_kit::install::hf_repo_listing(id, revision).ok()?;
     let base = listing.files.iter().any(|f| f.path.ends_with(".base"));
@@ -271,9 +289,29 @@ fn expected_bytes(tool: &std::path::Path, id: &str, variant: Option<&str>, file:
     }
 }
 
+/// Whether `basert list --remote --json` lists `id`.
+fn catalog_holds(remote_json: &str, id: &str) -> bool {
+    serde_json::from_str::<Vec<serde_json::Value>>(remote_json).is_ok_and(|entries| entries.iter().any(|m| m["id"] == id))
+}
+
+/// The variant of `id` that `basert pull … --dry-run` says the pull takes. Its `plan:` line
+/// names the variant in brackets after the id, for a bundle it will fetch (`plan: pull
+/// pre-converted org/a [cuda-q4mix] from org/a/a-cuda-q4mix.base@main (no conversion)`) and for
+/// one it has (`plan: org/a [default-q4] already installed at …`), as every basert that takes a
+/// variant has printed it. None from a plan that names no variant.
+fn planned_variant(plan: &str, id: &str) -> Option<String> {
+    let named = format!("{id} [");
+    plan.lines().filter(|line| line.starts_with("plan: ")).find_map(|line| {
+        let after = &line[line.find(&named)? + named.len()..];
+        let variant = &after[..after.find(']')?];
+        (!variant.is_empty()).then(|| variant.to_string())
+    })
+}
+
 /// The size `basert list --remote --json` gives the catalog's `id[:variant]` (or its `file`):
 /// the variant named (a size names the file of that size), else `default-q4`, else the Medium
-/// of a release in sizes, else the sole entry.
+/// of a release in sizes, else the sole entry. A bare id's is right only where basert takes
+/// that one: [`expected_bytes`] names the variant basert plans to take.
 fn catalog_size(remote_json: &str, id: &str, variant: Option<&str>, file: Option<&str>) -> Option<u64> {
     let entries: Vec<serde_json::Value> = serde_json::from_str(remote_json).ok()?;
     let mine: Vec<&serde_json::Value> = entries.iter().filter(|m| m["id"] == id && m["size_bytes"].is_u64()).collect();
@@ -658,7 +696,7 @@ mod tests {
 
 #[cfg(test)]
 mod pull_tests {
-    use super::{catalog_size, installed_file, installed_path, needs_pull, pull_args, takes_size, takes_variant, Basert};
+    use super::{catalog_holds, catalog_size, installed_file, installed_path, needs_pull, planned_variant, pull_args, takes_size, takes_variant, Basert};
     use superfluid_adapter_kit::{Pull, Runtime};
 
     #[test]
@@ -768,6 +806,36 @@ mod pull_tests {
         assert_eq!(catalog_size(remote, "org/x", None, None), None, "an entry without a size gives none");
         assert_eq!(catalog_size(remote, "org/raw", None, None), None, "a raw Hub repository is not in the catalog");
         assert_eq!(catalog_size("not json", "org/a", None, None), None);
+    }
+
+    /// The lines are basert's, 0.4.2 to 0.6.0 (`print_plan` and `say_installed` in its `hub.rs`).
+    #[test]
+    fn the_variant_a_pull_takes_is_the_one_basert_plans() {
+        let fetch = "plan: pull pre-converted org/a [cuda-q4mix] from org/a/a-cuda-q4mix.base@main (no conversion)\n";
+        assert_eq!(planned_variant(fetch, "org/a").as_deref(), Some("cuda-q4mix"));
+        let has = "plan: org/a [default-q4] already installed at /m/org/a/default-q4/model.base\n";
+        assert_eq!(planned_variant(has, "org/a").as_deref(), Some("default-q4"));
+        let a_file = "plan: pull a-Medium.base from org/a@main → org/a [file-a-medium-6583221f] (no conversion)\n";
+        assert_eq!(planned_variant(a_file, "org/a").as_deref(), Some("file-a-medium-6583221f"));
+        // a note before the plan is not it, and a plan that names no variant gives none
+        let noted = format!("note: org/a is cached\n{fetch}");
+        assert_eq!(planned_variant(&noted, "org/a").as_deref(), Some("cuda-q4mix"));
+        let by_width = "plan: pull pre-converted org/a from org/a@main selecting the q8 .base (catalog default is default-q4; no conversion)\n";
+        assert_eq!(planned_variant(by_width, "org/a"), None);
+        let from_source = "plan: fetch org/a@main → org/a (download pre-converted .base if the repo has one, else convert source locally)\n";
+        assert_eq!(planned_variant(from_source, "org/a"), None);
+        assert_eq!(planned_variant(fetch, "org/ab"), None, "another id's plan");
+        assert_eq!(planned_variant("org/a [cuda-q4mix]\n", "org/a"), None, "not a plan line");
+        assert_eq!(planned_variant("", "org/a"), None);
+
+        // the variant planned is sized by its catalog row, where the bare id's default-q4 was
+        let remote = r#"[
+            {"id": "org/a", "variant": "default-q4", "size_bytes": 400, "installed": false},
+            {"id": "org/a", "variant": "cuda-q4mix", "size_bytes": 500, "installed": false}
+        ]"#;
+        assert_eq!(catalog_size(remote, "org/a", None, None), Some(400));
+        assert_eq!(catalog_size(remote, "org/a", planned_variant(fetch, "org/a").as_deref(), None), Some(500));
+        assert!(catalog_holds(remote, "org/a") && !catalog_holds(remote, "org/raw") && !catalog_holds("not json", "org/a"));
     }
 
     #[test]

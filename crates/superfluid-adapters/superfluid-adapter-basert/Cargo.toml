@@ -18,9 +18,17 @@ serde_json = "1"
 name = "superfluid-worker-basert"
 path = "src/bin/superfluid-worker-basert.rs"
 
-# Plays the `basert` tool as well as the test, so it has its own `main`.
+# The stand-in `basert` of `pull_progress` marks the file it fetches into sparse, as basert does on Windows.
+[target.'cfg(windows)'.dev-dependencies]
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_System_IO"] }
+
+# Each plays the `basert` tool as well as the test, so it has its own `main`.
 [[test]]
 name = "pull_by_id"
+harness = false
+
+[[test]]
+name = "pull_progress"
 harness = false
 
 [lints]
