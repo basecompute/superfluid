@@ -1,6 +1,6 @@
 //! What installing basert fetches.
 
-use superfluid_adapter_kit::install::{fetch_json, source_name, version_key, Asset, Candidate, Host, Plan, Request, Unlisted};
+use superfluid_adapter_kit::install::{fetch_json, source_name, version_key, Asset, Candidate, HipSdk, Host, Plan, Request, Unlisted};
 use serde_json::Value;
 
 fn recipe() -> Value {
@@ -68,8 +68,9 @@ const ROCM_GPUS: [&str; 2] = ["gfx1151", "gfx1150"];
 /// The ROCm release the ROCm engine is linked against, which it finds at `/opt/rocm/core-<version>`.
 const ROCM_RUNTIME: &str = "10.0";
 
-/// The HIP SDK release the Windows engine is linked against: its hipBLAS and hipBLASLt are loaded from the SDK
-/// (`C:\Program Files\AMD\ROCm\<version>`, or `HIP_PATH`), the HIP runtime from the display driver.
+/// The HIP SDK release the Windows engine is linked against: its hipBLAS and hipBLASLt are loaded from the SDK, both
+/// from one directory's `bin` (`BASERT_HIP_SDK`, else `HIP_PATH`, else `C:\Program Files\AMD\ROCm\<version>`), the HIP
+/// runtime from the display driver.
 const WINDOWS_HIP_SDK: &str = "7.2";
 
 fn platform(host: &Host) -> Result<(&'static str, &'static str), String> {
@@ -135,16 +136,65 @@ fn windows_gpu_unnamed(host: &Host) -> String {
     }
 }
 
+/// What is wrong with the HIP SDK baseRT's Windows engine will load, or None when it will load: the directory the
+/// environment names (`BASERT_HIP_SDK`, else `HIP_PATH`), taken whether or not an SDK is there, else the installer's
+/// place for the release the engine is linked against. The engine loads `bin\hipblaslt.dll` and `bin\hipblas.dll` from
+/// that one directory when it makes its device, and has no other place to look.
+fn windows_sdk_missing(host: &Host) -> Option<String> {
+    let needs = format!("baseRT's ROCm engine for Windows loads hipBLAS and hipBLASLt from AMD's HIP SDK {WINDOWS_HIP_SDK}");
+    let again = "then `superfluid runtime install basert` again";
+    let here = host.describe();
+    let installed = host.hip_sdks.iter().find(|s| s.release.as_deref() == Some(WINDOWS_HIP_SDK));
+    // The library an SDK directory lacks, when it has the other.
+    let lacks = |sdk: &HipSdk| match (sdk.hipblas, sdk.hipblaslt) {
+        (false, true) => Some(r"bin\hipblas.dll"),
+        (true, false) => Some(r"bin\hipblaslt.dll"),
+        _ => None,
+    };
+    let Some((var, sdk)) = &host.hip_sdk_named else {
+        return match installed {
+            None => Some(format!("{needs}, and this is {here}: install the HIP SDK {WINDOWS_HIP_SDK} for Windows, {again}")),
+            Some(sdk) => lacks(sdk).map(|dll| {
+                format!(
+                    "{needs}, both from one directory, and the SDK at {} has no {dll}: repair or reinstall the HIP SDK \
+                     {WINDOWS_HIP_SDK}, {again}; this is {here}",
+                    sdk.dir.display()
+                )
+            }),
+        };
+    };
+    let dir = sdk.dir.display();
+    // A whole SDK of the right release in the installer's place is what the engine falls back to with the variable unset.
+    let unset = match installed.filter(|s| s.whole()) {
+        Some(whole) => format!(", or unset {var}: the HIP SDK {WINDOWS_HIP_SDK} is at {}", whole.dir.display()),
+        None => String::new(),
+    };
+    let from = format!("{needs}, from the directory {var} names when it is set");
+    if !sdk.hipblas && !sdk.hipblaslt {
+        return Some(format!(
+            "{from}, and {var} names {dir}, where there is no HIP SDK (neither bin\\hipblas.dll nor bin\\hipblaslt.dll): point {var} \
+             at the HIP SDK {WINDOWS_HIP_SDK}{unset}, {again}; this is {here}"
+        ));
+    }
+    if let Some(dll) = lacks(sdk) {
+        return Some(format!(
+            "{from}, both from that one directory, and {var} names {dir}, which has no {dll}: repair or reinstall that SDK, or point \
+             {var} at a HIP SDK {WINDOWS_HIP_SDK} that is whole{unset}, {again}; this is {here}"
+        ));
+    }
+    match sdk.release.as_deref() {
+        Some(release) if release != WINDOWS_HIP_SDK => Some(format!(
+            "{from}, and {var} names the HIP SDK {release} ({dir}): point {var} at the HIP SDK {WINDOWS_HIP_SDK}{unset}, {again}; \
+             this is {here}"
+        )),
+        _ => None,
+    }
+}
+
 /// What a release's engine needs here beyond itself: for the ROCm engine, AMD's ROCm runtime where it was linked to find it.
 fn runtime_missing(host: &Host, backend: &str) -> Option<String> {
     if backend == "rocm" && host.os == "windows" {
-        return (!host.rocm_runtimes.iter().any(|v| v == WINDOWS_HIP_SDK)).then(|| {
-            format!(
-                "baseRT's ROCm engine for Windows loads hipBLAS and hipBLASLt from AMD's HIP SDK {WINDOWS_HIP_SDK}, and this is {}: \
-                 install the HIP SDK {WINDOWS_HIP_SDK} for Windows, then `superfluid runtime install basert` again",
-                host.describe()
-            )
-        });
+        return windows_sdk_missing(host);
     }
     (backend == "rocm" && !host.rocm_runtimes.iter().any(|v| v == ROCM_RUNTIME)).then(|| {
         format!(
@@ -753,15 +803,29 @@ mod tests {
         assert_eq!(p.assets[0].sha256.as_deref(), Some("ab"), "a pinned engine is checked fetched from anywhere");
     }
 
+    /// A Windows machine with `gfx` as its GPU and each of `sdks` installed whole in the installer's place.
     fn windows_strix(gfx: &str, sdks: &[&str]) -> Host {
+        use superfluid_adapter_kit::install::HipSdk;
+        let installed = |release: &&str| HipSdk {
+            release: Some(release.to_string()),
+            dir: std::path::Path::new(r"C:\Program Files\AMD\ROCm").join(release),
+            hipblas: true,
+            hipblaslt: true,
+        };
         Host {
             os: "windows".into(),
             arch: "x64".into(),
             hip_driver: true,
             amd_gpus: vec![gfx.into()],
             rocm_runtimes: sdks.iter().map(|s| s.to_string()).collect(),
+            hip_sdks: sdks.iter().map(installed).collect(),
             ..Host::default()
         }
+    }
+
+    fn windows_pin(v: &str) -> Pin {
+        let name = format!("basert-engine-windows-x64-rocm-{v}.tar.gz");
+        Pin { version: v.to_string(), abi: Some(abi()), assets: vec![Asset { url: format!("https://pinned/{name}"), name, sha256: Some("ab".into()), size: Some(10) }] }
     }
 
     #[test]
@@ -835,5 +899,77 @@ mod tests {
         let plain = Host { os: "windows".into(), arch: "x64".into(), vulkan: true, ..Host::default() };
         let e = plan_with(&Request::default(), &plain, &[], &json!([])).unwrap_err();
         assert!(e.starts_with("baseRT publishes engines for") && e.ends_with("this is Windows x64, Vulkan"), "{e}");
+    }
+
+    #[test]
+    fn a_release_is_planned_against_the_sdk_the_windows_engine_will_load() {
+        use superfluid_adapter_kit::install::windows_host;
+        // Directories as a Windows machine has them, read as `Host::detect` reads them. No hipInfo is run here: the
+        // GPU is given, since which SDK the engine loads is the question.
+        let root = std::env::temp_dir().join(format!("superfluid-basert-windows-sdk-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (system32, program_files) = (root.join("System32"), root.join("Program Files"));
+        std::fs::create_dir_all(&system32).unwrap();
+        std::fs::write(system32.join("amdhip64_7.dll"), "x").unwrap();
+        let installed = program_files.join("AMD").join("ROCm");
+        let sdk = |at: &std::path::Path, libraries: &[&str]| {
+            let _ = std::fs::remove_dir_all(at);
+            std::fs::create_dir_all(at.join("bin")).unwrap();
+            for dll in libraries {
+                std::fs::write(at.join("bin").join(dll), "x").unwrap();
+            }
+        };
+        let both = ["hipblas.dll", "hipblaslt.dll"];
+        let host = |named: Option<(&str, std::path::PathBuf)>| {
+            let windows = Host { os: "windows".into(), arch: "x64".into(), ..Host::default() };
+            Host { amd_gpus: vec!["gfx1151".into()], ..windows_host(windows, &system32, &program_files, named, &[]) }
+        };
+        let pins = [windows_pin("0.6.0")];
+        let release = |host: &Host| plan_with(&Request { version: Some("0.6.0".into()), ..Request::default() }, host, &pins, &Value::Null);
+        let bundle = Request { from: Some(r"C:\Downloads\basert-engine-windows-x64-rocm-0.6.0.tar.gz".into()), untested: true, ..Request::default() };
+
+        // The 7.2 SDK whole in the installer's place, nothing named: the release installs.
+        sdk(&installed.join("7.2"), &both);
+        assert_eq!(release(&host(None)).unwrap()[0].install, "0.6.0-rocm");
+        assert_eq!(release(&host(Some(("HIP_PATH", installed.join("7.2"))))).unwrap()[0].install, "0.6.0-rocm", "named where it is");
+
+        // HIP_PATH left by an SDK since removed: the engine loads from what it names and nowhere else, so the 7.2
+        // beside it does not help. The refusal names the variable and the directory, and the way out.
+        let stale = installed.join("7.1");
+        let e = release(&host(Some(("HIP_PATH", stale.clone())))).unwrap_err();
+        assert!(e.contains("HIP_PATH names") && e.contains(&stale.display().to_string()), "{e}");
+        assert!(e.contains("no HIP SDK") && e.contains("unset HIP_PATH") && e.contains(&installed.join("7.2").display().to_string()), "{e}");
+        // BASERT_HIP_SDK is read before HIP_PATH, and is refused the same way.
+        let e = release(&host(Some(("BASERT_HIP_SDK", root.join("nowhere"))))).unwrap_err();
+        assert!(e.contains("BASERT_HIP_SDK names") && e.contains("unset BASERT_HIP_SDK"), "{e}");
+
+        // An SDK of another release named: the engine is linked against 7.2.
+        sdk(&installed.join("7.3"), &both);
+        let e = release(&host(Some(("HIP_PATH", installed.join("7.3"))))).unwrap_err();
+        assert!(e.contains("HIP_PATH names the HIP SDK 7.3") && e.contains("HIP SDK 7.2"), "{e}");
+        // A directory that is not named for a release is taken at its word when both libraries are there.
+        sdk(&root.join("sdk"), &both);
+        assert!(release(&host(Some(("BASERT_HIP_SDK", root.join("sdk"))))).is_ok());
+
+        // The 7.2 SDK without one of the two libraries: the engine loads both from it.
+        sdk(&installed.join("7.2"), &["hipblaslt.dll"]);
+        let e = release(&host(None)).unwrap_err();
+        assert!(e.contains(r"bin\hipblas.dll") && e.contains(&installed.join("7.2").display().to_string()), "{e}");
+        assert!(!e.contains(r"no bin\hipblaslt.dll"), "the library that is there is not the one named: {e}");
+        let e = release(&host(Some(("HIP_PATH", installed.join("7.2"))))).unwrap_err();
+        assert!(e.contains(r"bin\hipblas.dll") && e.contains("HIP_PATH"), "{e}");
+        sdk(&installed.join("7.2"), &["hipblas.dll"]);
+        assert!(release(&host(None)).unwrap_err().contains(r"bin\hipblaslt.dll"));
+
+        // A bundle named with --from may be built against another SDK: none of this stands in its way.
+        for named in [None, Some(("HIP_PATH", stale.clone())), Some(("HIP_PATH", installed.join("7.3")))] {
+            assert_eq!(plan_with(&bundle, &host(named), &pins, &Value::Null).unwrap()[0].install, "0.6.0-rocm");
+        }
+
+        // No 7.2 in the installer's place and nothing named: install it.
+        let _ = std::fs::remove_dir_all(installed.join("7.2"));
+        let e = release(&host(None)).unwrap_err();
+        assert!(e.contains("install the HIP SDK 7.2 for Windows"), "{e}");
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
