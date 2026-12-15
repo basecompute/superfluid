@@ -10,9 +10,9 @@ Superfluid is one daemon binary plus a worker per runtime. The runtimes themselv
 | macOS, Intel | CPU | no | no |
 | Linux x86-64 | CUDA, ROCm, Vulkan or CPU | no | ROCm (AMD Strix Halo or Strix Point GPU, ROCm 10) |
 | Linux arm64 | CUDA, Vulkan or CPU | no | CUDA (NVIDIA GPU) |
-| Windows x86-64 | CUDA, Vulkan or CPU; ROCm by name | no | no |
+| Windows x86-64 | CUDA, Vulkan or CPU; ROCm by name | no | ROCm (AMD Strix Halo or Strix Point GPU, AMD's HIP SDK 7.2; baseRT 0.6.0 or later) |
 
-Windows is new: it serves GGUF models through llama.cpp, from a release of its own or a source build ([Windows](#windows) below).
+Windows is new: it serves GGUF models through llama.cpp and, on an AMD Strix GPU, baseRT models, from a release of its own or a source build ([Windows](#windows) below).
 
 ## Install a release
 
@@ -59,7 +59,7 @@ The first builds `superfluid`, `superfluid-workerd` and `superfluid-noded` from 
 
 `cargo install` places programs and nothing else, so it brings neither the llama.cpp nor the MLX runtime within reach. `superfluid runtime install <id>` looks for the adapter's worker beside `superfluid` and in a release's `libexec/superfluid`, and says so when there is none. `cargo install superfluid-adapter-llamacpp` puts llama.cpp's worker there, and the install then stops for the tokenizer library (`libsuperfluid_tokenizer_llamacpp`), which is a library and so nothing `cargo install` builds. For those two runtimes take a release, or [build from source](#build-from-source).
 
-On Windows the first line builds with the MSVC toolchain, and what it builds serves no model: its one runtime is baseRT, which has no engine there. `cargo install superfluid --no-default-features --features llamacpp,tui` builds the daemon a Windows release carries, and meets the same two wants as elsewhere, the second of which (`superfluid_tokenizer_llamacpp.dll`) no `cargo install` answers. Programs installed this way also load the Visual C++ runtime (`vcruntime140.dll`) from the system, where a release links it in: the setting is in the repository's cargo configuration, and cargo reads none from a crate it installs. Take the release ([Windows](#windows)), or build from source there.
+On Windows the two lines build with the MSVC toolchain, and what they build serves baseRT models only, on an AMD Strix GPU with the HIP SDK ([Windows](#windows)). `cargo install superfluid --features llamacpp,tui` builds the daemon a Windows release carries, with llama.cpp's adapter beside baseRT's, and for llama.cpp it meets the same two wants as elsewhere, the second of which (`superfluid_tokenizer_llamacpp.dll`) no `cargo install` answers. Programs installed this way also load the Visual C++ runtime (`vcruntime140.dll`) from the system, where a release links it in: the setting is in the repository's cargo configuration, and cargo reads none from a crate it installs. Take the release ([Windows](#windows)), or build from source there.
 
 ## Build from source
 
@@ -107,7 +107,7 @@ SUPERFLUID_WORKER_MLX=target/adapters/superfluid-worker-mlx superfluid runtime i
 
 ### Windows
 
-Windows 10 1803 or later, x86-64. Superfluid serves GGUF models through llama.cpp there; baseRT and MLX have no Windows engine.
+Windows 10 1803 or later, x86-64. Superfluid serves GGUF models through llama.cpp there, and baseRT models on an AMD Strix Halo or Strix Point GPU with baseRT 0.6.0 or later: its Windows engine needs AMD's display driver and AMD's HIP SDK 7.2 for Windows, whose hipBLAS and hipBLASLt it loads (`superfluid runtime install basert` says when the SDK is missing). MLX has no Windows engine.
 
 A release, in PowerShell:
 
@@ -130,12 +130,12 @@ Nothing else has to be installed first. Superfluid's own programs need no Visual
 | `SUPERFLUID_NO_PATH` | unset | set to anything to leave `PATH` as it is |
 | `SUPERFLUID_RELEASE_URL` | GitHub | where the release's files are: a mirror, or a folder (`file:///C:/...`) |
 
-From source, the daemon builds with llama.cpp and the terminal monitor, and without its default features, which link baseRT:
+From source, the daemon builds with its default features, as elsewhere (they link baseRT's adapter; the engine is loaded when a model is served), and with llama.cpp and the terminal monitor, as a release's does. The second line builds what sits beside it: the two runtimes' workers, and the library GGUF files are tokenized with.
 
 ```powershell
 git clone https://github.com/basecompute/superfluid; cd superfluid
-cargo build --release -p superfluid --no-default-features --features llamacpp,tui
-cargo build --release -p superfluid-adapter-llamacpp -p superfluid-tokenizer-llamacpp
+cargo build --release -p superfluid --features llamacpp,tui
+cargo build --release -p superfluid-adapter-llamacpp -p superfluid-tokenizer-llamacpp -p superfluid-adapter-basert
 $env:PATH = "$PWD\target\release;$env:PATH"
 superfluid serve unsloth/Qwen3-0.6B-GGUF:Q4_K_M
 ```
@@ -172,7 +172,7 @@ superfluid runtime install basert
 |---|---|
 | `llamacpp` | llama.cpp's own release build for this machine (Metal; CUDA, ROCm, Vulkan or CPU on Linux; CUDA, Vulkan or CPU on Windows), checked against pinned SHA-256s |
 | `mlx` | a private CPython 3.12 with `mlx`, `mlx-lm` and their dependencies, every wheel pinned by hash. Your own Python is never used or changed |
-| `basert` | the baseRT engine bundle (Apple silicon, Linux arm64 with an NVIDIA GPU, or Linux x86-64 with an AMD Strix Halo or Strix Point GPU) from baseRT's releases |
+| `basert` | the baseRT engine bundle (Apple silicon, Linux arm64 with an NVIDIA GPU, or Linux and Windows x86-64 with an AMD Strix Halo or Strix Point GPU) from baseRT's releases |
 
 Installs live under `~/.superfluid/runtimes/` (`$SUPERFLUID_HOME`). After installing, `superfluid runtimes` shows each as `ready` with its version and device. Pinning, updates and repair are in [Runtimes](../models/runtimes.md).
 

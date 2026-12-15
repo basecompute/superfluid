@@ -43,7 +43,7 @@ irm https://basecompute.co/sf/install.ps1 | iex
 superfluid serve unsloth/Qwen3.8-27B-GGUF:UD-Q4_K_M
 ```
 
-The first run installs the BaseRT runtime, downloads the model and serves it at `http://127.0.0.1:8453`. BaseRT runs on Apple silicon, on Linux arm64 with an NVIDIA GPU and on Linux x86-64 with an AMD Strix Halo or Strix Point GPU.
+The first run installs the BaseRT runtime, downloads the model and serves it at `http://127.0.0.1:8453`. BaseRT runs on Apple silicon, on Linux arm64 with an NVIDIA GPU and on Linux and Windows x86-64 with an AMD Strix Halo or Strix Point GPU (on Windows with AMD's HIP SDK 7.2 installed).
 
 You can also use llama.cpp or MLX. The model id picks the runtime: a GGUF repo such as `unsloth/Qwen3.8-27B-GGUF:UD-Q4_K_M` runs on llama.cpp, and an `mlx-community/...` repo runs on MLX (Apple silicon only).
 

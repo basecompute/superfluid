@@ -431,22 +431,35 @@ fn installed_path(list_json: &str, id: &str, variant: Option<&str>) -> Result<st
 }
 
 fn basert_tool() -> Result<std::path::PathBuf, String> {
-    if let Some(p) = std::env::var_os("BASERT_CLI").filter(|p| !p.is_empty()) {
+    let beside = || libbasert::load().ok().and_then(|lib| lib.path.parent().map(Path::to_path_buf));
+    find_tool(std::env::var_os("BASERT_CLI"), beside, std::env::var_os("PATH"), std::env::consts::EXE_SUFFIX)
+}
+
+/// The `basert` tool: the one `named` (BASERT_CLI), else the one in `beside` (libbaseRT's directory), else the first in
+/// the directories of `path` (PATH). It is looked for by the name its file has, which ends in the platform's
+/// `exe_suffix`: `basert.exe` on Windows, where no file is named `basert`.
+fn find_tool(
+    named: Option<std::ffi::OsString>,
+    beside: impl FnOnce() -> Option<std::path::PathBuf>,
+    path: Option<std::ffi::OsString>,
+    exe_suffix: &str,
+) -> Result<std::path::PathBuf, String> {
+    if let Some(p) = named.filter(|p| !p.is_empty()) {
         return Ok(p.into());
     }
-    let beside = libbasert::load().ok().and_then(|lib| lib.path.parent().map(|d| d.join("basert")));
-    if let Some(p) = beside.filter(|p| p.is_file()) {
+    let name = format!("basert{exe_suffix}");
+    if let Some(p) = beside().map(|d| d.join(&name)).filter(|p| p.is_file()) {
         return Ok(p);
     }
-    std::env::var_os("PATH")
-        .into_iter()
+    path.into_iter()
         .flat_map(|paths| std::env::split_paths(&paths).collect::<Vec<_>>())
-        .map(|d| d.join("basert"))
+        .map(|d| d.join(&name))
         .find(|p| p.is_file())
         .ok_or_else(|| {
-            "no `basert` tool to pull basert models with: not beside libbaseRT, not on PATH, and BASERT_CLI is not set \
-             (`superfluid runtime install basert` brings it)"
-                .to_string()
+            format!(
+                "no `basert` tool to pull basert models with: no {name} beside libbaseRT or on PATH, and BASERT_CLI is not set \
+                 (`superfluid runtime install basert` brings it)"
+            )
         })
 }
 
@@ -796,6 +809,35 @@ mod pull_tests {
         assert_eq!(argv(&named, "basert 0.4.1\n"), format!("org/a {every}"), "an older basert takes the id alone");
         assert_eq!(argv(&named, "garbage"), format!("org/a {every}"), "so does one that names no version");
         assert_eq!(argv(&format!("org/a {every}"), "basert 0.4.2\n"), format!("org/a {every}"), "a bare id is pulled as before");
+    }
+
+    #[test]
+    fn the_basert_tool_is_found_by_the_name_its_file_has() {
+        use super::find_tool;
+        let root = std::env::temp_dir().join(format!("superfluid-basert-tool-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        // Each system's layout: the tool beside the library, and one in a directory of PATH.
+        for (suffix, file) in [("", "basert"), (".exe", "basert.exe")] {
+            let (lib, on_path, empty) = (root.join(file).join("lib"), root.join(file).join("bin"), root.join(file).join("empty"));
+            for dir in [&lib, &on_path, &empty] {
+                std::fs::create_dir_all(dir).unwrap();
+            }
+            std::fs::write(lib.join(file), "").unwrap();
+            std::fs::write(on_path.join(file), "").unwrap();
+            let path = std::env::join_paths([&empty, &on_path]).unwrap();
+            assert_eq!(find_tool(None, || Some(lib.clone()), Some(path.clone()), suffix).unwrap(), lib.join(file), "beside libbaseRT");
+            assert_eq!(find_tool(None, || None, Some(path.clone()), suffix).unwrap(), on_path.join(file), "on PATH");
+            assert_eq!(find_tool(None, || Some(empty.clone()), Some(path.clone()), suffix).unwrap(), on_path.join(file), "PATH after the library's directory");
+            // BASERT_CLI is taken as named, and an empty one is no name.
+            assert_eq!(find_tool(Some("C:/tools/b.exe".into()), || panic!("not looked for"), None, suffix).unwrap(), std::path::PathBuf::from("C:/tools/b.exe"));
+            assert_eq!(find_tool(Some("".into()), || None, Some(path), suffix).unwrap(), on_path.join(file));
+            let e = find_tool(None, || Some(empty.clone()), Some(empty.clone().into_os_string()), suffix).unwrap_err();
+            assert!(e.contains(&format!("no {file} beside libbaseRT or on PATH")) && e.contains("BASERT_CLI"), "{e}");
+        }
+        // The other system's name is not this one's tool.
+        let lib = root.join("basert").join("lib");
+        assert!(find_tool(None, || Some(lib.clone()), None, ".exe").is_err(), "a file named basert is not Windows' basert.exe");
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

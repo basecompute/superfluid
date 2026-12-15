@@ -13,6 +13,15 @@ pub struct Host {
     pub nvidia_driver: Option<String>,
     pub cuda_runtime: Option<u32>,
     pub rocm: bool,
+    /// On Windows, the AMD display driver's HIP runtime is here (`amdhip64_7.dll` in System32), which baseRT's engine runs
+    /// on. It is not `rocm`, which stays false there: llama.cpp's ROCm build for Windows is named with `--backend rocm`.
+    pub hip_driver: bool,
+    /// On Windows, the HIP SDK the environment names, with the variable that names it: `BASERT_HIP_SDK`, else `HIP_PATH`
+    /// (the SDK's installer sets it). baseRT's engine loads the SDK from there and nowhere else, whether or not one is there.
+    pub hip_sdk_named: Option<(String, HipSdk)>,
+    /// On Windows, the HIP SDKs in the installer's own place (`%ProgramFiles%\AMD\ROCm\<release>`), oldest first: where
+    /// baseRT's engine looks for the release it is linked against when the environment names no SDK.
+    pub hip_sdks: Vec<HipSdk>,
     /// The AMD GPUs by LLVM target (`gfx1151`), as HIP numbers them: the first is device 0 ([`hip_view`]). When
     /// `amd_order_unknown`, the driver's GPUs in node order instead.
     pub amd_gpus: Vec<String>,
@@ -24,6 +33,48 @@ pub struct Host {
     /// The ROCm releases installed side by side as `/opt/rocm/core-<version>`, as AMD's ROCm 10 packages lay them out (`10.0`).
     pub rocm_runtimes: Vec<String>,
     pub vulkan: bool,
+}
+
+/// A directory AMD's HIP SDK for Windows is, or is said to be, in. baseRT's engine loads hipBLAS and hipBLASLt from one
+/// SDK's `bin`, both of them, so which of the two is there is kept for each.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct HipSdk {
+    /// Its release, when the directory is named for one, as the SDK's installer names it (`7.2`).
+    pub release: Option<String>,
+    pub dir: PathBuf,
+    pub hipblas: bool,
+    pub hipblaslt: bool,
+}
+
+impl HipSdk {
+    /// What is at `dir`, a trailing separator or not (the installer's HIP_PATH ends in one).
+    pub fn at(dir: &Path) -> HipSdk {
+        let dir = PathBuf::from(dir.to_string_lossy().trim_end_matches(['\\', '/']));
+        let name = dir.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+        let named_for_a_release = name.split('.').count() == 2 && name.split('.').all(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()));
+        let bin = dir.join("bin");
+        HipSdk {
+            release: named_for_a_release.then(|| name.to_string()),
+            hipblas: bin.join("hipblas.dll").is_file(),
+            hipblaslt: bin.join("hipblaslt.dll").is_file(),
+            dir,
+        }
+    }
+
+    /// Whether both libraries the engine loads are there.
+    pub fn whole(&self) -> bool {
+        self.hipblas && self.hipblaslt
+    }
+
+    fn to_json(&self) -> Value {
+        json!({"release": self.release, "dir": self.dir, "hipblas": self.hipblas, "hipblaslt": self.hipblaslt})
+    }
+}
+
+/// The HIP SDK the environment names for baseRT's Windows engine, and the variable that does: `BASERT_HIP_SDK`, else
+/// `HIP_PATH`, the first of them that is set to anything, as the engine reads them.
+pub fn named_hip_sdk(env: impl Fn(&str) -> Option<std::ffi::OsString>) -> Option<(&'static str, PathBuf)> {
+    ["BASERT_HIP_SDK", "HIP_PATH"].into_iter().find_map(|var| env(var).filter(|v| !v.is_empty()).map(|v| (var, PathBuf::from(v))))
 }
 
 impl Host {
@@ -42,13 +93,9 @@ impl Host {
         let mut host = Host::here();
         if host.os == "windows" {
             let system32 = PathBuf::from(std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into())).join("System32");
-            // The loader every Vulkan driver installs; which GPU it finds is llama.cpp's to say.
-            host.vulkan = system32.join("vulkan-1.dll").is_file();
-            host.nvidia_driver = windows_nvidia_driver(&system32);
+            let program_files = PathBuf::from(std::env::var_os("ProgramFiles").unwrap_or_else(|| r"C:\Program Files".into()));
             let path: Vec<PathBuf> = std::env::var_os("PATH").map(|p| std::env::split_paths(&p).collect()).unwrap_or_default();
-            host.cuda_runtime = windows_cuda_runtime(&path);
-            // No AMD HIP install is looked for: llama.cpp's ROCm build for Windows carries its own runtime, and
-            // whether the display driver serves it is not something a file here says. `--backend rocm` names it.
+            host = windows_host(host, &system32, &program_files, named_hip_sdk(|var| std::env::var_os(var)), &path);
         }
         if host.os == "linux" {
             host.nvidia_driver = std::fs::read_to_string("/proc/driver/nvidia/version").ok().and_then(|t| nvidia_driver_version(&t));
@@ -103,8 +150,10 @@ impl Host {
     pub fn to_json(&self) -> Value {
         json!({
             "os": self.os, "arch": self.arch, "nvidia_driver": self.nvidia_driver,
-            "cuda_runtime": self.cuda_runtime, "rocm": self.rocm, "amd_gpus": self.amd_gpus,
+            "cuda_runtime": self.cuda_runtime, "rocm": self.rocm, "hip_driver": self.hip_driver, "amd_gpus": self.amd_gpus,
             "amd_order_unknown": self.amd_order_unknown, "rocm_runtimes": self.rocm_runtimes, "vulkan": self.vulkan,
+            "hip_sdk_named": self.hip_sdk_named.as_ref().map(|(var, sdk)| json!({"by": var, "sdk": sdk.to_json()})),
+            "hip_sdks": self.hip_sdks.iter().map(HipSdk::to_json).collect::<Vec<_>>(),
         })
     }
 }
@@ -275,6 +324,119 @@ fn nvidia_driver_version(text: &str) -> Option<String> {
         parts.len() >= 2 && parts.iter().all(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()))
     })
     .map(str::to_string)
+}
+
+/// What [`Host::detect`] reads on Windows, of what it is given: System32, Program Files, the HIP SDK the environment
+/// names ([`named_hip_sdk`]) and the directories of `PATH`.
+pub fn windows_host(mut host: Host, system32: &Path, program_files: &Path, named: Option<(&str, PathBuf)>, path: &[PathBuf]) -> Host {
+    // The loader every Vulkan driver installs; which GPU it finds is llama.cpp's to say.
+    host.vulkan = system32.join("vulkan-1.dll").is_file();
+    host.nvidia_driver = windows_nvidia_driver(system32);
+    host.cuda_runtime = windows_cuda_runtime(path);
+    // `rocm` stays false: llama.cpp's ROCm build for Windows carries its own runtime, and whether the display driver
+    // serves it is not something a file here says, so `--backend rocm` names it. baseRT's engine runs on the driver's
+    // HIP runtime (amdhip64_7.dll) with hipBLAS and hipBLASLt from AMD's HIP SDK, whose hipInfo names the GPUs.
+    host.hip_driver = system32.join("amdhip64_7.dll").is_file();
+    host.hip_sdks = windows_hip_sdks(&program_files.join("AMD").join("ROCm"));
+    host.hip_sdk_named = named.map(|(var, dir)| (var.to_string(), HipSdk::at(&dir)));
+    let named = host.hip_sdk_named.as_ref().map(|(_, sdk)| sdk);
+    let mut releases: Vec<String> = host.hip_sdks.iter().chain(named).filter(|s| s.hipblaslt).filter_map(|s| s.release.clone()).collect();
+    releases.sort_by_key(|v| release_key(v));
+    releases.dedup();
+    host.rocm_runtimes = releases;
+    if host.hip_driver {
+        host.amd_gpus = windows_amd_gpus(&hip_info_probes(named, &host.hip_sdks), Duration::from_secs(10));
+    }
+    host
+}
+
+fn release_key(release: &str) -> Vec<u32> {
+    release.split('.').map(|p| p.parse::<u32>().unwrap_or(0)).collect()
+}
+
+/// AMD's HIP SDKs for Windows under `root` (`C:\Program Files\AMD\ROCm`), oldest first: each `<major.minor>` directory
+/// with hipBLAS or hipBLASLt in its `bin`.
+pub fn windows_hip_sdks(root: &Path) -> Vec<HipSdk> {
+    let mut out: Vec<HipSdk> = std::fs::read_dir(root)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| HipSdk::at(&e.path()))
+        .filter(|sdk| sdk.release.is_some() && (sdk.hipblas || sdk.hipblaslt))
+        .collect();
+    out.sort_by_key(|sdk| release_key(sdk.release.as_deref().unwrap_or_default()));
+    out
+}
+
+/// The hipInfo programs to ask which GPUs HIP sees, in the order they are asked: the one of the SDK the environment
+/// names, which is the SDK in use, then those of the installed ones, newest first. Any of them names the same GPUs, so
+/// one that is missing (an SDK half removed, or not yet whole) or lists none leaves the question to the next.
+fn hip_info_probes(named: Option<&HipSdk>, sdks: &[HipSdk]) -> Vec<PathBuf> {
+    let mut probes: Vec<PathBuf> = Vec::new();
+    for sdk in named.into_iter().chain(sdks.iter().rev()) {
+        let probe = sdk.dir.join("bin").join("hipInfo.exe");
+        if !probes.contains(&probe) {
+            probes.push(probe);
+        }
+    }
+    probes
+}
+
+/// The AMD GPUs by LLVM target, in HIP's order, as a HIP SDK's hipInfo lists them (`gcnArchName: gfx1151`): the first
+/// of `probes` that is there and names one. They share `within`; a probe that hangs leaves the next none of it.
+fn windows_amd_gpus(probes: &[PathBuf], within: Duration) -> Vec<String> {
+    let started = std::time::Instant::now();
+    for hip_info in probes.iter().filter(|p| p.is_file()) {
+        let Some(left) = within.checked_sub(started.elapsed()).filter(|d| !d.is_zero()) else { break };
+        let gpus = hip_info_gpus(&run_hip_info(hip_info, left));
+        if !gpus.is_empty() {
+            return gpus;
+        }
+    }
+    Vec::new()
+}
+
+/// What `hip_info` prints, given `within` to print it.
+fn run_hip_info(hip_info: &Path, within: Duration) -> String {
+    let Ok(mut child) = Command::new(hip_info)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+    else {
+        return String::new();
+    };
+    // Read as it writes (a full pipe would stall it).
+    let mut stdout = child.stdout.take();
+    let reader = std::thread::spawn(move || {
+        let mut text = String::new();
+        if let Some(out) = stdout.as_mut() {
+            let _ = std::io::Read::read_to_string(out, &mut text);
+        }
+        text
+    });
+    let started = std::time::Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) if started.elapsed() < within => std::thread::sleep(Duration::from_millis(20)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break;
+            }
+        }
+    }
+    reader.join().unwrap_or_default()
+}
+
+/// The `gcnArchName` of each device hipInfo printed, without feature suffixes (`gfx1151:xnack-` is `gfx1151`).
+pub fn hip_info_gpus(text: &str) -> Vec<String> {
+    text.lines()
+        .filter_map(|l| l.trim().strip_prefix("gcnArchName:"))
+        .filter_map(|v| v.trim().split(':').next().map(str::to_string))
+        .filter(|g| g.starts_with("gfx"))
+        .collect()
 }
 
 /// The NVIDIA driver's version on Windows (`566.36`), from the tool the driver installs beside itself. None without
@@ -621,6 +783,29 @@ fn local_path(src: &str) -> Option<&str> {
     src.strip_prefix("file://").or_else(|| (!src.contains("://")).then_some(src))
 }
 
+/// The file name of an install's source (`--from`): what follows the last `/` of a URL or of a path. A path on Windows
+/// (`windows`, the host's system) is read as Windows reads one, so what follows its last `\` or its drive too:
+/// `C:\Downloads\x.tar.gz`, `.\files\x.tar.gz` and `C:x.tar.gz` are all `x.tar.gz`.
+pub fn source_name(src: &str, windows: bool) -> &str {
+    match local_path(src) {
+        Some(path) if windows => {
+            let name = path.rsplit(['/', '\\']).next().unwrap_or(path);
+            match name.as_bytes() {
+                [drive, b':', ..] if drive.is_ascii_alphabetic() => &name[2..],
+                _ => name,
+            }
+        }
+        _ => src.rsplit('/').next().unwrap_or(src),
+    }
+}
+
+/// Whether `name` is the name of one file, with no directory, drive or `..` in it: joined to a directory, it is a
+/// file of that directory and nothing else.
+fn names_one_file(name: &str) -> bool {
+    let mut parts = Path::new(name).components();
+    matches!((parts.next(), parts.next()), (Some(std::path::Component::Normal(only)), None) if only == std::ffi::OsStr::new(name))
+}
+
 /// What is wrong with fetching `asset`, before anything is fetched: a download is run, so one
 /// from anywhere but this machine needs a SHA-256 named in advance.
 pub fn unchecked(asset: &Asset) -> Option<String> {
@@ -634,6 +819,11 @@ pub fn unchecked(asset: &Asset) -> Option<String> {
 }
 
 pub fn fetch(asset: &Asset, dir: &Path) -> Result<(PathBuf, String), String> {
+    // A path for a name would be staged outside `dir`: an absolute one names the source itself, which the copy would
+    // be made over and the install would then remove as its fetched file.
+    if !names_one_file(&asset.name) {
+        return Err(format!("{:?} is not a file's name: what is fetched from {} is staged as one file of the install's own directory", asset.name, asset.url));
+    }
     if let Some(why) = unchecked(asset) {
         return Err(why);
     }
@@ -818,13 +1008,23 @@ pub fn hf_offline() -> bool {
     })
 }
 
-/// Where this platform keeps caches: `~/Library/Caches` on macOS, else `XDG_CACHE_HOME` or
-/// `~/.cache`, as llama.cpp and basert place theirs.
+/// Where this platform keeps caches, which is where basert keeps its models (`baseRT/models` under it) and llama.cpp
+/// its own: [`cache_dir_of`] for this system and this process's environment.
 pub fn platform_cache_dir() -> PathBuf {
-    if cfg!(target_os = "macos") {
-        return home_dir().join("Library").join("Caches");
+    let env = |name| std::env::var_os(name).filter(|v| !v.is_empty());
+    cache_dir_of(std::env::consts::OS, &home_dir(), env("XDG_CACHE_HOME"), env("LOCALAPPDATA"))
+}
+
+/// The cache directory of the system `os` for a user whose home is `home`, as basert finds it (the `dirs` crate's
+/// `cache_dir`): `~/Library/Caches` on macOS; on Windows the local application data folder, which a process is
+/// given as `LOCALAPPDATA` (`AppData\Local` under the profile); elsewhere `XDG_CACHE_HOME` when it is an absolute
+/// path, else `~/.cache`.
+pub fn cache_dir_of(os: &str, home: &Path, xdg_cache: Option<std::ffi::OsString>, local_app_data: Option<std::ffi::OsString>) -> PathBuf {
+    match os {
+        "macos" => home.join("Library").join("Caches"),
+        "windows" => local_app_data.map(PathBuf::from).unwrap_or_else(|| home.join("AppData").join("Local")),
+        _ => xdg_cache.map(PathBuf::from).filter(|p| p.is_absolute()).unwrap_or_else(|| home.join(".cache")),
     }
-    std::env::var_os("XDG_CACHE_HOME").filter(|v| !v.is_empty()).map(PathBuf::from).unwrap_or_else(|| home_dir().join(".cache"))
 }
 
 fn home_dir() -> PathBuf {
@@ -1305,6 +1505,101 @@ mod tests {
     }
 
     #[test]
+    fn a_source_is_named_by_its_file_as_its_system_reads_a_path() {
+        let bundle = "basert-engine-windows-x64-rocm-0.6.0.tar.gz";
+        // On Windows: under a drive, relative, with either separator or both, on a share, on a drive with no directory.
+        for src in [
+            format!(r"C:\Downloads\{bundle}"),
+            format!(r".\files\{bundle}"),
+            format!("C:/Downloads/{bundle}"),
+            format!(r"C:\Downloads/mixed\{bundle}"),
+            format!(r"\\server\share\{bundle}"),
+            format!("C:{bundle}"),
+            format!(r"file://C:\Downloads\{bundle}"),
+            bundle.to_string(),
+        ] {
+            assert_eq!(source_name(&src, true), bundle, "{src}");
+        }
+        // A URL is split at `/` alone, on either system.
+        assert_eq!(source_name(&format!(r"https://mirror/a\b/{bundle}"), true), bundle);
+        assert_eq!(source_name(&format!("https://mirror/dir/{bundle}"), false), bundle);
+        // Elsewhere a backslash and a colon are characters of a file's name.
+        assert_eq!(source_name(&format!("/x/{bundle}"), false), bundle);
+        assert_eq!(source_name(r"/x/odd\name.tar.gz", false), r"odd\name.tar.gz");
+        assert_eq!(source_name("/x/C:name.tar.gz", false), "C:name.tar.gz");
+    }
+
+    #[test]
+    fn a_fetched_file_is_staged_under_its_name_and_never_over_its_source() {
+        let dir = std::env::temp_dir().join(format!("superfluid-kit-fetch-name-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (downloads, staging) = (dir.join("downloads"), dir.join("staging"));
+        std::fs::create_dir_all(&downloads).unwrap();
+        std::fs::create_dir_all(&staging).unwrap();
+        let src = downloads.join("bundle.tar.gz");
+        std::fs::write(&src, b"engine").unwrap();
+        let named = |name: &str| Asset { name: name.into(), url: src.display().to_string(), sha256: None, size: None };
+        // A file's name: copied into staging, the source as it was.
+        let (dest, _) = fetch(&named("bundle.tar.gz"), &staging).unwrap();
+        assert_eq!(dest, staging.join("bundle.tar.gz"));
+        assert_eq!(std::fs::read(&dest).unwrap(), b"engine");
+        assert_eq!(std::fs::read(&src).unwrap(), b"engine");
+        // A path for a name would be joined onto staging, where an absolute one is the source itself: the copy would
+        // be made over the source, which the install then removes as its fetched file.
+        for name in [src.display().to_string(), "sub/bundle.tar.gz".to_string(), "../bundle.tar.gz".to_string(), "..".to_string(), String::new()] {
+            let e = fetch(&named(&name), &staging).unwrap_err();
+            assert!(e.contains("is not a file's name"), "{name:?}: {e}");
+            assert_eq!(std::fs::read(&src).unwrap(), b"engine", "{name:?}: the source is as it was");
+        }
+        let left: Vec<String> = std::fs::read_dir(&staging).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+        assert_eq!(left, ["bundle.tar.gz"], "nothing is staged for a refused name");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn windows_is_read_from_its_system_directory_and_the_hip_sdks() {
+        let root = std::env::temp_dir().join(format!("superfluid-kit-windows-host-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (system32, program_files) = (root.join("System32"), root.join("Program Files"));
+        std::fs::create_dir_all(&system32).unwrap();
+        let windows = || Host { os: "windows".into(), arch: "x64".into(), ..Host::default() };
+        let read = || windows_host(windows(), &system32, &program_files, None, &[]);
+        assert_eq!(read(), windows(), "no driver of any kind");
+        // AMD's display driver: its HIP runtime and the Vulkan loader. It is not a ROCm install, which is what
+        // `rocm` says of a host and what llama.cpp's ROCm build is chosen by.
+        std::fs::write(system32.join("amdhip64_7.dll"), "x").unwrap();
+        std::fs::write(system32.join("vulkan-1.dll"), "x").unwrap();
+        let driver = read();
+        assert!(driver.hip_driver && driver.vulkan && !driver.rocm, "{driver:?}");
+        assert!(driver.rocm_runtimes.is_empty() && driver.amd_gpus.is_empty(), "no SDK, so no hipInfo to name the GPU: {driver:?}");
+        assert_eq!(driver.describe(), "Windows x64, Vulkan");
+        // The HIP SDK beside it.
+        let bin = program_files.join("AMD").join("ROCm").join("7.2").join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::write(bin.join("hipblaslt.dll"), "x").unwrap();
+        let sdk = read();
+        assert!(sdk.hip_driver && !sdk.rocm && sdk.rocm_runtimes == ["7.2"], "{sdk:?}");
+        assert_eq!(sdk.to_json()["hip_driver"], true);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn the_cache_directory_is_the_one_each_system_gives_basert() {
+        let os = |p: &Path| Some(p.as_os_str().to_os_string());
+        // Absolute on whichever system runs the test.
+        let root = std::env::temp_dir();
+        let (home, xdg, local) = (root.join("home"), root.join("xdg"), root.join("AppData-Local"));
+        assert_eq!(cache_dir_of("macos", &home, os(&xdg), os(&local)), home.join("Library").join("Caches"));
+        assert_eq!(cache_dir_of("linux", &home, os(&xdg), os(&local)), xdg);
+        assert_eq!(cache_dir_of("linux", &home, None, os(&local)), home.join(".cache"));
+        assert_eq!(cache_dir_of("linux", &home, os(Path::new("rel")), None), home.join(".cache"), "a relative XDG_CACHE_HOME is not one");
+        // Windows keeps caches in the local application data folder, whatever XDG_CACHE_HOME says: basert.exe's models
+        // are in `%LOCALAPPDATA%\baseRT\models`, not under `.cache` in the profile.
+        assert_eq!(cache_dir_of("windows", &home, os(&xdg), os(&local)), local);
+        assert_eq!(cache_dir_of("windows", &home, None, None), home.join("AppData").join("Local"), "the folder's place in a profile");
+    }
+
+    #[test]
     fn a_local_file_is_fetched_and_checked_against_its_digest() {
         let dir = std::env::temp_dir().join(format!("superfluid-kit-fetch-{}", std::process::id()));
         let out = dir.join("out");
@@ -1395,5 +1690,83 @@ mod tests {
         std::fs::create_dir_all(dir.join("d/pkg")).unwrap();
         assert_eq!(single_top(&dir.join("d")).unwrap(), dir.join("d/pkg"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hip_info_names_each_gpu_by_target_without_features() {
+        let text = "device#                           0\nName:                             AMD Radeon(TM) 8060S Graphics\n\
+                    gcnArchName:                      gfx1151\ndevice#                           1\n\
+                    gcnArchName:                      gfx1100:sramecc-:xnack-\n";
+        assert_eq!(hip_info_gpus(text), ["gfx1151", "gfx1100"]);
+        assert!(hip_info_gpus("no devices\n").is_empty());
+    }
+
+    #[test]
+    fn windows_hip_sdks_are_the_release_directories_with_a_library() {
+        let root = std::env::temp_dir().join(format!("superfluid-kit-hip-sdks-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let sdk = |v: &str, libraries: &[&str]| {
+            let bin = root.join(v).join("bin");
+            std::fs::create_dir_all(&bin).unwrap();
+            for dll in libraries {
+                std::fs::write(bin.join(dll), "x").unwrap();
+            }
+        };
+        let both = ["hipblas.dll", "hipblaslt.dll"];
+        sdk("7.2", &both);
+        sdk("6.4", &["hipblaslt.dll"]);
+        sdk("10.1", &both);
+        sdk("7.1", &[]);
+        sdk("notes", &both);
+        assert!(windows_hip_sdks(&root.join("installed")).is_empty(), "no SDK directory, no SDK");
+        let found = windows_hip_sdks(&root);
+        let releases: Vec<&str> = found.iter().filter_map(|s| s.release.as_deref()).collect();
+        assert_eq!(releases, ["6.4", "7.2", "10.1"], "release order, and only a release's directory with a library in it");
+        assert_eq!(found.iter().map(HipSdk::whole).collect::<Vec<_>>(), [false, true, true], "which has both libraries");
+        assert!(found[0].hipblaslt && !found[0].hipblas, "{:?}", found[0]);
+        // A directory the environment names is read as it is: a trailing separator, a name that is no release, nothing there.
+        let named = HipSdk::at(Path::new(&format!("{}/", root.join("7.2").display())));
+        assert_eq!((named.release.as_deref(), named.whole(), named.dir.ends_with("7.2")), (Some("7.2"), true, true), "HIP_PATH, trailing separator and all");
+        assert_eq!(HipSdk::at(&root.join("notes")).release, None);
+        let gone = HipSdk::at(&root.join("7.0"));
+        assert_eq!((gone.release.as_deref(), gone.hipblas, gone.hipblaslt), (Some("7.0"), false, false), "a removed SDK is still what was named");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn the_sdk_the_environment_names_is_the_engines_first_variable_that_is_set() {
+        let env = |pairs: &'static [(&'static str, &'static str)]| move |var: &str| pairs.iter().find(|(k, _)| *k == var).map(|(_, v)| std::ffi::OsString::from(v));
+        assert_eq!(named_hip_sdk(env(&[])), None);
+        assert_eq!(named_hip_sdk(env(&[("HIP_PATH", "h")])), Some(("HIP_PATH", PathBuf::from("h"))));
+        assert_eq!(named_hip_sdk(env(&[("HIP_PATH", "h"), ("BASERT_HIP_SDK", "b")])), Some(("BASERT_HIP_SDK", PathBuf::from("b"))));
+        assert_eq!(named_hip_sdk(env(&[("HIP_PATH", "h"), ("BASERT_HIP_SDK", "")])), Some(("HIP_PATH", PathBuf::from("h"))), "an empty variable names nothing");
+    }
+
+    #[test]
+    fn windows_keeps_the_sdk_the_engine_will_load_and_the_ones_installed() {
+        let root = std::env::temp_dir().join(format!("superfluid-kit-windows-sdk-facts-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (system32, program_files) = (root.join("System32"), root.join("Program Files"));
+        std::fs::create_dir_all(&system32).unwrap();
+        let bin = program_files.join("AMD").join("ROCm").join("7.2").join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        for dll in ["hipblas.dll", "hipblaslt.dll"] {
+            std::fs::write(bin.join(dll), "x").unwrap();
+        }
+        let windows = || Host { os: "windows".into(), arch: "x64".into(), ..Host::default() };
+        // No variable: the installed SDKs alone.
+        let plain = windows_host(windows(), &system32, &program_files, None, &[]);
+        assert_eq!(plain.hip_sdk_named, None);
+        assert_eq!(plain.hip_sdks.iter().map(|s| (s.release.as_deref(), s.whole())).collect::<Vec<_>>(), [(Some("7.2"), true)]);
+        assert_eq!(plain.rocm_runtimes, ["7.2"]);
+        // HIP_PATH left behind by an SDK that was removed: it is still what the engine will load from.
+        let stale = program_files.join("AMD").join("ROCm").join("7.1");
+        let host = windows_host(windows(), &system32, &program_files, Some(("HIP_PATH", stale.clone())), &[]);
+        let (var, sdk) = host.hip_sdk_named.as_ref().expect("the named SDK");
+        assert_eq!((var.as_str(), sdk.release.as_deref(), sdk.whole(), &sdk.dir), ("HIP_PATH", Some("7.1"), false, &stale));
+        assert_eq!(host.rocm_runtimes, ["7.2"], "a release is installed where its hipBLASLt is");
+        assert_eq!(host.to_json()["hip_sdk_named"]["by"], "HIP_PATH");
+        assert_eq!(host.to_json()["hip_sdks"][0]["release"], "7.2");
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
