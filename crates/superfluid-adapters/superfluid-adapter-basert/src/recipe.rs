@@ -87,7 +87,7 @@ fn platform(host: &Host) -> Result<(&'static str, &'static str), String> {
         ("windows", "x64") if host.amd_gpus.first().is_some_and(strix) => Ok(("windows-x64-rocm", "rocm")),
         // With no GPU named there, one was not found unsupported: hipInfo is the HIP SDK's and runs on the display driver's
         // HIP runtime, so on a machine with either and not both, what is missing is what to say.
-        ("windows", "x64") if host.amd_gpus.is_empty() && (host.hip_driver || !host.rocm_runtimes.is_empty()) => Err(windows_gpu_unnamed(host)),
+        ("windows", "x64") if host.amd_gpus.is_empty() && (host.hip_driver || !windows_sdks(host).is_empty()) => Err(windows_gpu_unnamed(host)),
         ("linux", "x64") if host.amd_gpus.iter().any(strix) => {
             let i = host.amd_gpus.iter().position(strix).unwrap_or(0);
             // HIP_VISIBLE_DEVICES counts the GPUs ROCR_VISIBLE_DEVICES leaves, not the order an earlier HIP list made.
@@ -111,29 +111,48 @@ fn platform(host: &Host) -> Result<(&'static str, &'static str), String> {
 /// engine needs as well. hipInfo, the SDK's, is what names the GPUs, and it runs on the driver's HIP runtime.
 fn windows_gpu_unnamed(host: &Host) -> String {
     let runs_on = format!("runs on an AMD Strix Halo or Strix Point GPU ({})", ROCM_GPUS.join(", "));
-    let sdks = host.rocm_runtimes.join(" + ");
+    let sdks = windows_sdks(host);
+    let (here, are) = (sdks.join(" and "), if sdks.len() == 1 { "is" } else { "are" });
     let again = "then `superfluid runtime install basert` again";
-    if !host.hip_driver {
-        format!(
-            "AMD's HIP SDK {sdks} is here, but the display driver's HIP runtime (amdhip64_7.dll in System32) is not, and baseRT's \
-             ROCm engine for Windows runs on it: install or update AMD's display driver (AMD Software: Adrenalin Edition), {again}. \
-             The engine {runs_on}; this is {}",
-            host.describe()
-        )
-    } else if host.rocm_runtimes.is_empty() {
+    if sdks.is_empty() {
         format!(
             "AMD's display driver is here, but no HIP SDK is, and the SDK's hipInfo is what names this machine's GPU: install the \
              HIP SDK {WINDOWS_HIP_SDK} for Windows, which baseRT's ROCm engine loads hipBLAS and hipBLASLt from, {again}. The engine \
              {runs_on}; this is {}",
             host.describe()
         )
+    } else if !host.hip_driver {
+        format!(
+            "AMD's {here} {are} here, but the display driver's HIP runtime (amdhip64_7.dll in System32) is not, and baseRT's \
+             ROCm engine for Windows runs on it: install or update AMD's display driver (AMD Software: Adrenalin Edition), {again}. \
+             The engine {runs_on}; this is {}",
+            host.describe()
+        )
     } else {
         format!(
-            "AMD's display driver and HIP SDK {sdks} are here, but the SDK's hipInfo names no AMD GPU (it did not run, or it lists \
-             none), and baseRT's ROCm engine for Windows {runs_on}; this is {}",
+            "AMD's display driver and {here} are here, but hipInfo names no AMD GPU (it did not run, or it lists none), and \
+             baseRT's ROCm engine for Windows {runs_on}; this is {}",
             host.describe()
         )
     }
+}
+
+/// The HIP SDKs on a Windows host, each as it is told from the others: by its release, or by its directory when that
+/// is not named for one (an SDK the environment names may be anywhere). The named one is first; a directory that is
+/// named and has neither library in it is no SDK.
+fn windows_sdks(host: &Host) -> Vec<String> {
+    let named = host.hip_sdk_named.as_ref().map(|(_, sdk)| sdk).filter(|sdk| sdk.hipblas || sdk.hipblaslt);
+    let mut told: Vec<String> = Vec::new();
+    for sdk in named.into_iter().chain(&host.hip_sdks) {
+        let one = match &sdk.release {
+            Some(release) => format!("HIP SDK {release}"),
+            None => format!("HIP SDK in {}", sdk.dir.display()),
+        };
+        if !told.contains(&one) {
+            told.push(one);
+        }
+    }
+    told
 }
 
 /// What is wrong with the HIP SDK baseRT's Windows engine will load, or None when it will load: the directory the
@@ -883,7 +902,7 @@ mod tests {
         }
         assert!(versions_with(&driver_only, &[pin("0.6.0", Some(abi()), "ab")])[0].here.as_ref().unwrap_err().contains("install the HIP SDK 7.2"));
         // An SDK is there and its hipInfo named no GPU: the SDK is not what is missing.
-        let unnamed = Host { rocm_runtimes: vec!["7.2".into()], ..driver_only.clone() };
+        let unnamed = Host { amd_gpus: Vec::new(), vulkan: true, ..windows_strix("gfx1151", &["7.2"]) };
         let e = plan_with(&Request::default(), &unnamed, &[], &json!([])).unwrap_err();
         assert!(e.contains("hipInfo names no AMD GPU") && !e.contains("install the HIP SDK"), "{e}");
         // The SDK without the display driver's HIP runtime: the driver is what is missing.
@@ -970,6 +989,55 @@ mod tests {
         let _ = std::fs::remove_dir_all(installed.join("7.2"));
         let e = release(&host(None)).unwrap_err();
         assert!(e.contains("install the HIP SDK 7.2 for Windows"), "{e}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn an_sdk_in_a_directory_not_named_for_a_release_is_still_an_sdk_when_no_gpu_is_named() {
+        use superfluid_adapter_kit::install::windows_host;
+        // A whole SDK that HIP_PATH or BASERT_HIP_SDK names, in a directory with no release in its name, and no
+        // hipInfo to answer: the host has no release to list, and it has an SDK.
+        let root = std::env::temp_dir().join(format!("superfluid-basert-unversioned-sdk-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (system32, program_files, my_sdk) = (root.join("System32"), root.join("Program Files"), root.join("mySdk"));
+        std::fs::create_dir_all(&system32).unwrap();
+        std::fs::create_dir_all(my_sdk.join("bin")).unwrap();
+        for dll in ["hipblas.dll", "hipblaslt.dll"] {
+            std::fs::write(my_sdk.join("bin").join(dll), "x").unwrap();
+        }
+        let host = |driver: bool, named: Option<(&str, std::path::PathBuf)>| {
+            let dll = system32.join("amdhip64_7.dll");
+            match driver {
+                true => std::fs::write(&dll, "x").unwrap(),
+                false => drop(std::fs::remove_file(&dll)),
+            }
+            windows_host(Host { os: "windows".into(), arch: "x64".into(), ..Host::default() }, &system32, &program_files, named, &[])
+        };
+        let refusal = |host: &Host| plan_with(&Request::default(), host, &[], &json!([])).unwrap_err();
+        let at = my_sdk.display().to_string();
+        for var in ["HIP_PATH", "BASERT_HIP_SDK"] {
+            // With the display driver: the SDK is here, and hipInfo is what named no GPU.
+            let with_driver = host(true, Some((var, my_sdk.clone())));
+            assert!(with_driver.rocm_runtimes.is_empty() && with_driver.amd_gpus.is_empty(), "{with_driver:?}");
+            let e = refusal(&with_driver);
+            assert!(e.contains("hipInfo names no AMD GPU") && e.contains(&at), "{var}: {e}");
+            assert!(!e.contains("no HIP SDK is") && !e.contains("install the HIP SDK"), "{var}: the SDK is not what is missing: {e}");
+            // Without it: the driver is what is missing, and the machine is not refused as one with nothing of AMD's.
+            let e = refusal(&host(false, Some((var, my_sdk.clone()))));
+            assert!(e.contains("amdhip64_7.dll") && e.contains("display driver") && e.contains(&at), "{var}: {e}");
+            assert!(!e.starts_with("baseRT publishes engines for"), "{var}: {e}");
+        }
+        // A directory named with no SDK in it is no SDK: with the driver the SDK is asked for, and without it the
+        // machine has nothing of AMD's.
+        let nowhere = root.join("gone");
+        assert!(refusal(&host(true, Some(("HIP_PATH", nowhere.clone())))).contains("install the HIP SDK 7.2 for Windows"));
+        assert!(refusal(&host(false, Some(("HIP_PATH", nowhere)))).starts_with("baseRT publishes engines for"));
+        // An installed release beside the named directory: both are told.
+        let installed = program_files.join("AMD").join("ROCm").join("7.2").join("bin");
+        std::fs::create_dir_all(&installed).unwrap();
+        std::fs::write(installed.join("hipblaslt.dll"), "x").unwrap();
+        let e = refusal(&host(true, Some(("HIP_PATH", my_sdk.clone()))));
+        assert!(e.contains(&at) && e.contains("HIP SDK 7.2") && e.contains("hipInfo names no AMD GPU"), "{e}");
         let _ = std::fs::remove_dir_all(&root);
     }
 }
