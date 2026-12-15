@@ -1,6 +1,7 @@
 //! A pull's progress as the worker prints it where there is no terminal: the bytes grow as the `basert` tool fetches
 //! them, against the size of the variant the tool takes, not that of the id's `default-q4`. The model the pull
-//! answers with is the variant it fetched, though `default-q4` is installed beside it.
+//! answers with is the variant it fetched, though `default-q4` is installed beside it. A pull with `--force` that
+//! replaces an install is sized by the catalog, not by the file it replaces.
 //!
 //! This binary plays both parts: the test, and the `basert` tool. As the tool it is a catalog with a universal
 //! `default-q4` and a larger `cuda-q4mix`, and it takes the second, as basert does for a backend that has a bundle of
@@ -29,8 +30,10 @@ fn main() {
     match args.as_slice() {
         ["list", "--json"] => list(false),
         ["list", "--remote", "--json"] => list(true),
-        ["pull", ID, "--dry-run"] => println!("plan: pull pre-converted {ID} [{TAKEN}] from {ID}/Qwen3-0.6B-{TAKEN}.base@main (no conversion)"),
-        ["pull", ID] => fetch(),
+        ["pull", ID, "--dry-run"] | ["pull", ID, "--force", "--dry-run"] => {
+            println!("plan: pull pre-converted {ID} [{TAKEN}] from {ID}/Qwen3-0.6B-{TAKEN}.base@main (no conversion)")
+        }
+        ["pull", ID] | ["pull", ID, "--force"] => fetch(),
         _ if args.contains(&"--list") => println!("{TEST}: test"),
         _ => {
             a_pull_counts_what_is_fetched_against_the_variant_basert_takes();
@@ -39,7 +42,8 @@ fn main() {
     }
 }
 
-/// Where the tool keeps its models, as the test tells it and the worker.
+/// Where the tool keeps its models, as the test tells it and the worker. The worker also has the tool list its
+/// catalog in a models directory of its own, where nothing is installed.
 fn models() -> PathBuf {
     PathBuf::from(std::env::var_os("BASERT_MODELS_DIR").expect("the models directory"))
 }
@@ -128,19 +132,14 @@ fn sparse(file: &std::fs::File, sparse: bool) {
     let _ = (file, sparse);
 }
 
-fn a_pull_counts_what_is_fetched_against_the_variant_basert_takes() {
-    let root = std::env::temp_dir().join(format!("superfluid-basert-pull-progress-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&root);
+/// The worker's `pull <id> <args>` in `root`, with the tool on PATH: its reply, and the `pull:` lines it printed.
+fn pull(root: &std::path::Path, args: &[&str]) -> (serde_json::Value, Vec<String>) {
     let bin = root.join("bin");
     std::fs::create_dir_all(&bin).unwrap();
     std::fs::copy(std::env::current_exe().expect("own path"), bin.join(format!("basert{}", std::env::consts::EXE_SUFFIX))).unwrap();
-    // The universal bundle is here from an earlier pull: not the one this pull takes, and not the one it answers with.
-    let universal = root.join("models").join("basecompute").join("Qwen3-0.6B").join("default-q4").join("model.base");
-    std::fs::create_dir_all(universal.parent().unwrap()).unwrap();
-    std::fs::write(&universal, b"BASE").unwrap();
-
     let out = Command::new(env!("CARGO_BIN_EXE_superfluid-worker-basert"))
         .args(["pull", ID])
+        .args(args)
         .env("PATH", &bin)
         .env("BASERT_MODELS_DIR", root.join("models"))
         .env_remove("BASERT_CLI")
@@ -157,22 +156,52 @@ fn a_pull_counts_what_is_fetched_against_the_variant_basert_takes() {
     let said = String::from_utf8_lossy(&out.stderr);
     assert!(out.status.success(), "the pull: {said}");
     let reply: serde_json::Value = serde_json::from_slice(&out.stdout).expect("the worker's reply");
-    let fetched = root.join("models").join("basecompute").join("Qwen3-0.6B").join(TAKEN).join("model.base");
-    assert_eq!(reply["path"], serde_json::json!(fetched), "the bundle the pull fetched, not the default-q4 beside it: {reply}");
-
     // Without a terminal the worker prints a line once bytes have landed, then one every ten seconds, and a summary.
-    let lines: Vec<&str> = said.lines().filter_map(|line| line.strip_prefix("pull: ")).collect();
-    let [first, .., summary] = lines.as_slice() else {
-        panic!("a line as the pull goes and its summary: {said}");
-    };
-    // `8.4 MB / 50 MB (16%), 34 MB/s, 1s left`: under way, against the size of the variant taken.
+    (reply, said.lines().filter_map(|line| line.strip_prefix("pull: ")).map(str::to_string).collect())
+}
+
+/// Installs `bytes` bytes as `variant` of the model in `root`, as an earlier pull left it.
+fn install(root: &std::path::Path, variant: &str, bytes: u64) -> PathBuf {
+    let path = root.join("models").join("basecompute").join("Qwen3-0.6B").join(variant).join("model.base");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::File::create(&path).unwrap().set_len(bytes).unwrap();
+    path
+}
+
+fn a_pull_counts_what_is_fetched_against_the_variant_basert_takes() {
     let (taken, default_q4) = (size(TAKEN_BYTES), size(DEFAULT_Q4_BYTES));
     assert_ne!(taken, default_q4);
-    assert!(first.contains(&format!(" / {taken} (")), "the total is the {TAKEN} bundle's {taken}, not default-q4's {default_q4}: {first}");
-    let percent: u64 = first.split_once('(').and_then(|(_, rest)| rest.split_once("%)")).and_then(|(pct, _)| pct.parse().ok()).expect(first);
-    assert!((1..100).contains(&percent), "a chunk or more of {} has landed, and not yet all: {first}", TAKEN_BYTES / CHUNK);
-    assert!(!first.contains("finishing"), "{first}");
-    // `50 MB in 2s (34 MB/s)`: all of it, the chunk written just before the file was moved included, and once.
-    assert!(summary.starts_with(&format!("{taken} in ")), "all {taken} fetched: {summary}");
+    // `8.4 MB / 50 MB (16%), 34 MB/s, 1s left`: under way, against the size of the variant taken; `50 MB in 2s (34
+    // MB/s)`: all of it, the chunk written just before the file was moved included, and once.
+    let under_way_and_whole = |lines: &[String], why: &str| {
+        let [first, .., summary] = lines else {
+            panic!("a line as the pull goes and its summary: {lines:?}");
+        };
+        assert!(first.contains(&format!(" / {taken} (")), "the total is the {TAKEN} bundle's {taken}, {why}: {first}");
+        let percent: u64 = first.split_once('(').and_then(|(_, rest)| rest.split_once("%)")).and_then(|(pct, _)| pct.parse().ok()).expect(first);
+        assert!((1..100).contains(&percent), "a chunk or more of {} has landed, and not yet all: {first}", TAKEN_BYTES / CHUNK);
+        assert!(!first.contains("finishing"), "{first}");
+        assert!(summary.starts_with(&format!("{taken} in ")), "all {taken} fetched: {summary}");
+    };
+
+    // The universal bundle is here from an earlier pull: not the one this pull takes, and not the one it answers with.
+    let root = std::env::temp_dir().join(format!("superfluid-basert-pull-progress-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    install(&root, "default-q4", 4);
+    let (reply, lines) = pull(&root, &[]);
+    let fetched = root.join("models").join("basecompute").join("Qwen3-0.6B").join(TAKEN).join("model.base");
+    assert_eq!(reply["path"], serde_json::json!(fetched), "the bundle the pull fetched, not the default-q4 beside it: {reply}");
+    under_way_and_whole(&lines, &format!("not default-q4's {default_q4}"));
+    let _ = std::fs::remove_dir_all(&root);
+
+    // An older, smaller file of the variant is installed, and `--force` replaces it: the bar is the catalog's size of
+    // what is fetched, not the size of the file on disk.
+    let root = std::env::temp_dir().join(format!("superfluid-basert-pull-progress-force-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let older = install(&root, TAKEN, CHUNK);
+    let (reply, lines) = pull(&root, &["--force"]);
+    assert_eq!(reply["path"], serde_json::json!(older), "{reply}");
+    assert_eq!(std::fs::metadata(&older).unwrap().len(), TAKEN_BYTES, "the install is the file fetched");
+    under_way_and_whole(&lines, &format!("not the {} of the file replaced", size(CHUNK)));
     let _ = std::fs::remove_dir_all(&root);
 }

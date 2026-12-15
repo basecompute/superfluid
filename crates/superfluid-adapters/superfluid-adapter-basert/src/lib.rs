@@ -158,8 +158,9 @@ impl Runtime for Basert {
         let (id, variant) = pull.split()?;
         let tool = basert_tool()?;
         let file = pull.option("file").flatten();
-        // The variant basert takes for this pull, once it has been asked.
+        // The variant basert takes for this pull, once it has been asked, and the catalog's rows, once listed.
         let mut planned = None;
+        let mut catalog = None;
         if !pull.offline {
             let installed = if variant.is_some() { installed_list(&tool, false).unwrap_or_default() } else { String::new() };
             if needs_pull(&installed, id, variant, pull.option("force").is_some()) {
@@ -170,12 +171,14 @@ impl Runtime for Basert {
                 // the catalog or the Hub sizes the bar; not under HF_HUB_OFFLINE, which keeps off the network
                 let mut total = None;
                 if !superfluid_adapter_kit::install::hf_offline() {
+                    // the installs and the catalog, which this brings up to date in the models directory
                     let remote = said(std::process::Command::new(&tool).args(["list", "--remote", "--json"]));
-                    // a file named is the file; an id the catalog does not hold has no variant to ask after
+                    // a file named is the file; an id neither holds has no variant to ask after
                     if file.is_none() && remote.as_deref().is_some_and(|remote| catalog_holds(remote, id)) {
                         planned = plan(&tool, &args, id);
                     }
-                    total = expected_bytes(remote.as_deref(), planned.as_deref(), id, variant, file, pull.option("revision").flatten());
+                    catalog = catalog_listing(&tool);
+                    total = expected_bytes(catalog.as_deref(), planned.as_deref(), id, variant, file, pull.option("revision").flatten());
                 }
                 let watch = superfluid_adapter_kit::progress::Watch {
                     // a finished download is moved from the repository's staging into the install tree: followed there
@@ -200,7 +203,7 @@ impl Runtime for Basert {
                 // plan a pull is started, so nothing of a lookup can reach the Hub, whatever is installed or removed
                 // meanwhile.
                 let several = || planned.is_none() && installed_count(&list, id) > 1;
-                let default = || catalog_listing(&tool).and_then(|listed| catalog_default(&listed, id));
+                let default = || catalog.clone().or_else(|| catalog_listing(&tool)).and_then(|listed| catalog_default(&listed, id));
                 let wanted = wanted_quant(pull).or_else(|| several().then(default).flatten());
                 served_path(&list, id, planned.as_deref(), wanted.as_deref(), own_slot())
             }
@@ -351,18 +354,17 @@ fn plan(tool: &std::path::Path, args: &[String], id: &str) -> Option<String> {
     planned_variant(&said(std::process::Command::new(tool).arg("pull").args(args).arg("--dry-run"))?, id)
 }
 
-/// What a pull of `id` fetches, in bytes, for its progress bar: a catalog model's `.base` as
-/// `basert list --remote --json` (`remote`) sizes it, or a raw Hub repository's weights as the
-/// Hub lists them. Where basert planned a variant for a bare id (`planned`), that variant's row
-/// sizes the pull and no other does: the list holds the installs too, and the size of another
-/// variant that is installed is not this pull's. Best effort: with no row for it, or a listing
-/// that fails, the bar has no total.
-fn expected_bytes(remote: Option<&str>, planned: Option<&str>, id: &str, variant: Option<&str>, file: Option<&str>, revision: Option<&str>) -> Option<u64> {
-    if let Some(remote) = remote {
-        let by_plan = planned.and_then(|planned| catalog_size(remote, id, Some(planned), None));
+/// What a pull of `id` fetches, in bytes, for its progress bar: a catalog model's `.base` as the catalog's rows
+/// ([`catalog_listing`], `catalog`) size it, or a raw Hub repository's weights as the Hub lists them. The catalog's
+/// rows alone: an installed variant's size is that of the file on disk, which a pull with `--force` replaces with
+/// another. Where basert planned a variant for a bare id (`planned`), that variant's row sizes the pull and no other
+/// does. Best effort: with no row for it, or a listing that fails, the bar has no total.
+fn expected_bytes(catalog: Option<&str>, planned: Option<&str>, id: &str, variant: Option<&str>, file: Option<&str>, revision: Option<&str>) -> Option<u64> {
+    if let Some(catalog) = catalog {
+        let by_plan = planned.and_then(|planned| catalog_size(catalog, id, Some(planned), None));
         // what the pull itself names (a variant, a size, a file) is no guess; a bare id's `default-q4` or sole row is
         let named = variant.is_some() || file.is_some() || planned.is_none();
-        match by_plan.or_else(|| named.then(|| catalog_size(remote, id, variant, file)).flatten()) {
+        match by_plan.or_else(|| named.then(|| catalog_size(catalog, id, variant, file)).flatten()) {
             Some(bytes) => return Some(bytes),
             None if planned.is_some() => return None,
             None => {}
@@ -379,7 +381,7 @@ fn expected_bytes(remote: Option<&str>, planned: Option<&str>, id: &str, variant
     }
 }
 
-/// Whether `basert list --remote --json` lists `id`.
+/// Whether `basert list --remote --json` lists `id`, installed or in the catalog.
 fn catalog_holds(remote_json: &str, id: &str) -> bool {
     serde_json::from_str::<Vec<serde_json::Value>>(remote_json).is_ok_and(|entries| entries.iter().any(|m| m["id"] == id))
 }
@@ -1043,20 +1045,17 @@ mod pull_tests {
 
     #[test]
     fn a_planned_variant_with_no_row_leaves_the_bar_without_a_total() {
-        // The list holds the installs too. A repository the catalog does not hold, its q4 installed: a pull with
-        // `--target base-q8` fetches its q8, which has no row, and the installed q4's size is not that pull's.
-        let local_q4 = r#"[{"id": "org/raw", "variant": "default-q4", "size_bytes": 8388608, "installed": true, "source_kind": "local", "path": "/m/q4.base"}]"#;
-        assert!(catalog_holds(local_q4, "org/raw"));
-        assert_eq!(catalog_size(local_q4, "org/raw", None, None), Some(8388608), "the sole row, which a bare id with no plan is sized by");
-        assert_eq!(expected_bytes(Some(local_q4), Some("default-q8"), "org/raw", None, None, None), None);
-        assert_eq!(expected_bytes(Some(local_q4), Some("default-q4"), "org/raw", None, None, None), Some(8388608), "the variant planned, when it has a row");
-        // nor is the catalog's default-q4, beside a variant planned that has no row
+        // The bar is sized by the catalog's rows alone, which a repository the catalog does not hold has none of: a
+        // pull of its q8 has no total, whatever is installed of it.
+        assert_eq!(expected_bytes(Some("[]"), Some("default-q8"), "org/raw", None, None, None), None);
+        // nor is the catalog's default-q4 the size of a variant planned that has no row
         let remote = r#"[
             {"id": "org/a", "variant": "default-q4", "size_bytes": 400, "installed": false},
             {"id": "org/a", "variant": "cuda-q4mix", "size_bytes": 500, "installed": false},
             {"id": "org/a", "variant": "file-a-small-1", "size_bytes": 10, "installed": false, "file": "a-Small.base"}
         ]"#;
         assert_eq!(expected_bytes(Some(remote), Some("file-a-medium-6583221f"), "org/a", None, None, None), None);
+        assert_eq!(expected_bytes(Some(remote), Some("cuda-q4mix"), "org/a", None, None, None), Some(500), "the variant planned, by its row");
         // what the pull itself names is no guess: a variant, or a size, is sized by its own row though the plan's
         // name for it has none
         assert_eq!(expected_bytes(Some(remote), Some("default-q8"), "org/a", Some("cuda-q4mix"), None, None), Some(500));
