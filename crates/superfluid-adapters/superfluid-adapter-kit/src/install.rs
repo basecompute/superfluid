@@ -939,13 +939,23 @@ pub fn hf_offline() -> bool {
     })
 }
 
-/// Where this platform keeps caches: `~/Library/Caches` on macOS, else `XDG_CACHE_HOME` or
-/// `~/.cache`, as llama.cpp and basert place theirs.
+/// Where this platform keeps caches, which is where basert keeps its models (`baseRT/models` under it) and llama.cpp
+/// its own: [`cache_dir_of`] for this system and this process's environment.
 pub fn platform_cache_dir() -> PathBuf {
-    if cfg!(target_os = "macos") {
-        return home_dir().join("Library").join("Caches");
+    let env = |name| std::env::var_os(name).filter(|v| !v.is_empty());
+    cache_dir_of(std::env::consts::OS, &home_dir(), env("XDG_CACHE_HOME"), env("LOCALAPPDATA"))
+}
+
+/// The cache directory of the system `os` for a user whose home is `home`, as basert finds it (the `dirs` crate's
+/// `cache_dir`): `~/Library/Caches` on macOS; on Windows the local application data folder, which a process is
+/// given as `LOCALAPPDATA` (`AppData\Local` under the profile); elsewhere `XDG_CACHE_HOME` when it is an absolute
+/// path, else `~/.cache`.
+pub fn cache_dir_of(os: &str, home: &Path, xdg_cache: Option<std::ffi::OsString>, local_app_data: Option<std::ffi::OsString>) -> PathBuf {
+    match os {
+        "macos" => home.join("Library").join("Caches"),
+        "windows" => local_app_data.map(PathBuf::from).unwrap_or_else(|| home.join("AppData").join("Local")),
+        _ => xdg_cache.map(PathBuf::from).filter(|p| p.is_absolute()).unwrap_or_else(|| home.join(".cache")),
     }
-    std::env::var_os("XDG_CACHE_HOME").filter(|v| !v.is_empty()).map(PathBuf::from).unwrap_or_else(|| home_dir().join(".cache"))
 }
 
 fn home_dir() -> PathBuf {
@@ -1502,6 +1512,22 @@ mod tests {
         assert!(sdk.hip_driver && !sdk.rocm && sdk.rocm_runtimes == ["7.2"], "{sdk:?}");
         assert_eq!(sdk.to_json()["hip_driver"], true);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn the_cache_directory_is_the_one_each_system_gives_basert() {
+        let os = |p: &Path| Some(p.as_os_str().to_os_string());
+        // Absolute on whichever system runs the test.
+        let root = std::env::temp_dir();
+        let (home, xdg, local) = (root.join("home"), root.join("xdg"), root.join("AppData-Local"));
+        assert_eq!(cache_dir_of("macos", &home, os(&xdg), os(&local)), home.join("Library").join("Caches"));
+        assert_eq!(cache_dir_of("linux", &home, os(&xdg), os(&local)), xdg);
+        assert_eq!(cache_dir_of("linux", &home, None, os(&local)), home.join(".cache"));
+        assert_eq!(cache_dir_of("linux", &home, os(Path::new("rel")), None), home.join(".cache"), "a relative XDG_CACHE_HOME is not one");
+        // Windows keeps caches in the local application data folder, whatever XDG_CACHE_HOME says: basert.exe's models
+        // are in `%LOCALAPPDATA%\baseRT\models`, not under `.cache` in the profile.
+        assert_eq!(cache_dir_of("windows", &home, os(&xdg), os(&local)), local);
+        assert_eq!(cache_dir_of("windows", &home, None, None), home.join("AppData").join("Local"), "the folder's place in a profile");
     }
 
     #[test]

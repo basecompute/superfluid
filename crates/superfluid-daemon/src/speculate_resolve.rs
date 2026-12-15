@@ -500,25 +500,26 @@ pub fn auto_search_dirs(target: &Path) -> Vec<(PathBuf, usize)> {
 
 fn hub_roots() -> Vec<PathBuf> {
     let env = |k| std::env::var_os(k).filter(|v| !v.is_empty());
-    hub_roots_from(env("BASERT_MODELS_DIR"), std::env::home_dir().map(Into::into).filter(|h: &std::ffi::OsString| !h.is_empty()), env("XDG_CACHE_HOME"))
+    let home = std::env::home_dir().map(Into::into).filter(|h: &std::ffi::OsString| !h.is_empty());
+    hub_roots_from(std::env::consts::OS, env("BASERT_MODELS_DIR"), home, env("XDG_CACHE_HOME"), env("LOCALAPPDATA"))
 }
 
+/// Where `basert pull` installs models on the system `os`: `models_dir` (BASERT_MODELS_DIR) alone when it is set,
+/// else `baseRT/models` under that system's cache directory, then under `~/.cache`, where an older basert kept them.
 fn hub_roots_from(
+    os: &str,
     models_dir: Option<std::ffi::OsString>,
     home: Option<std::ffi::OsString>,
     xdg_cache: Option<std::ffi::OsString>,
+    local_app_data: Option<std::ffi::OsString>,
 ) -> Vec<PathBuf> {
     if let Some(v) = models_dir {
         return vec![PathBuf::from(v)];
     }
     let Some(home) = home.map(PathBuf::from) else { return vec![] };
-    let platform = if cfg!(target_os = "macos") {
-        home.join("Library/Caches")
-    } else {
-        xdg_cache.map(PathBuf::from).filter(|p| p.is_absolute()).unwrap_or_else(|| home.join(".cache"))
-    };
-    let mut roots = vec![platform.join("baseRT/models")];
-    let legacy = home.join(".cache/baseRT/models");
+    let platform = superfluid_adapter_kit::install::cache_dir_of(os, &home, xdg_cache, local_app_data);
+    let mut roots = vec![platform.join("baseRT").join("models")];
+    let legacy = home.join(".cache").join("baseRT").join("models");
     if !roots.contains(&legacy) {
         roots.push(legacy);
     }
@@ -889,19 +890,27 @@ mod tests {
         assert_eq!(sizing_path("prompt-lookup", t), None);
     }
 
-    #[cfg(unix)]
     #[test]
     fn the_hub_cache_is_where_basert_pull_installs() {
-        let os = |s: &str| Some(std::ffi::OsString::from(s));
-        assert_eq!(hub_roots_from(os("/m"), os("/h"), None), vec![PathBuf::from("/m")]);
-        let roots = hub_roots_from(None, os("/h"), os("/xdg"));
-        if cfg!(target_os = "macos") {
-            assert_eq!(roots, vec![PathBuf::from("/h/Library/Caches/baseRT/models"), PathBuf::from("/h/.cache/baseRT/models")]);
-        } else {
-            assert_eq!(roots, vec![PathBuf::from("/xdg/baseRT/models"), PathBuf::from("/h/.cache/baseRT/models")]);
-            assert_eq!(hub_roots_from(None, os("/h"), os("rel")), vec![PathBuf::from("/h/.cache/baseRT/models")]);
+        let os = |p: &Path| Some(p.as_os_str().to_os_string());
+        // Absolute on whichever system runs the test.
+        let root = std::env::temp_dir();
+        let (home, xdg, local, named) = (root.join("h"), root.join("xdg"), root.join("AppData-Local"), root.join("m"));
+        let legacy = home.join(".cache").join("baseRT").join("models");
+        for system in ["macos", "linux", "windows"] {
+            assert_eq!(hub_roots_from(system, os(&named), os(&home), os(&xdg), os(&local)), vec![named.clone()], "{system}: BASERT_MODELS_DIR alone");
+            assert!(hub_roots_from(system, None, None, None, None).is_empty(), "{system}: no home");
         }
-        assert!(hub_roots_from(None, None, None).is_empty());
+        let mac = hub_roots_from("macos", None, os(&home), os(&xdg), os(&local));
+        assert_eq!(mac, vec![home.join("Library").join("Caches").join("baseRT").join("models"), legacy.clone()]);
+        let linux = hub_roots_from("linux", None, os(&home), os(&xdg), os(&local));
+        assert_eq!(linux, vec![xdg.join("baseRT").join("models"), legacy.clone()]);
+        assert_eq!(hub_roots_from("linux", None, os(&home), os(Path::new("rel")), None), vec![legacy.clone()], "a relative XDG_CACHE_HOME is not one");
+        // Windows: basert.exe keeps its models under the local application data folder.
+        let windows = hub_roots_from("windows", None, os(&home), os(&xdg), os(&local));
+        assert_eq!(windows, vec![local.join("baseRT").join("models"), legacy.clone()]);
+        let windows = hub_roots_from("windows", None, os(&home), None, None);
+        assert_eq!(windows, vec![home.join("AppData").join("Local").join("baseRT").join("models"), legacy]);
     }
 
     #[test]
