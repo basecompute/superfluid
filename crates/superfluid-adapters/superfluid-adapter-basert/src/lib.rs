@@ -157,6 +157,9 @@ impl Runtime for Basert {
     fn pull(&self, pull: &Pull, _args: &WorkerArgs) -> Result<std::path::PathBuf, String> {
         let (id, variant) = pull.split()?;
         let tool = basert_tool()?;
+        let file = pull.option("file").flatten();
+        // The variant basert takes for this pull, once it has been asked.
+        let mut planned = None;
         if !pull.offline {
             let installed = if variant.is_some() { installed_list(&tool).unwrap_or_default() } else { String::new() };
             if needs_pull(&installed, id, variant, pull.option("force").is_some()) {
@@ -165,15 +168,20 @@ impl Runtime for Basert {
                 let mut cmd = std::process::Command::new(&tool);
                 cmd.arg("pull").args(&args);
                 // the catalog or the Hub sizes the bar; not under HF_HUB_OFFLINE, which keeps off the network
+                let mut total = None;
+                if !superfluid_adapter_kit::install::hf_offline() {
+                    let remote = said(std::process::Command::new(&tool).args(["list", "--remote", "--json"]));
+                    // a file named is the file; an id the catalog does not hold has no variant to ask after
+                    if file.is_none() && remote.as_deref().is_some_and(|remote| catalog_holds(remote, id)) {
+                        planned = plan(&tool, &args, id, false);
+                    }
+                    total = expected_bytes(remote.as_deref(), planned.as_deref(), id, variant, file, pull.option("revision").flatten());
+                }
                 let watch = superfluid_adapter_kit::progress::Watch {
                     // a finished download is moved from the repository's staging into the install tree: followed there
                     roots: vec![staging_dir(id)],
                     follow: vec![models_dir()],
-                    total: if superfluid_adapter_kit::install::hf_offline() {
-                        None
-                    } else {
-                        expected_bytes(&tool, &args, id, variant, pull.option("file").flatten(), pull.option("revision").flatten())
-                    },
+                    total,
                 };
                 superfluid_adapter_kit::progress::watched(Some(watch), || {
                     superfluid_adapter_kit::run_tool(&mut cmd, &format!("basert pull {}", args[0]))
@@ -181,9 +189,15 @@ impl Runtime for Basert {
             }
         }
         let list = installed_list(&tool)?;
-        // a file taken by name is served from the install basert records it in
-        match (variant, pull.option("file").flatten()) {
+        match (variant, file) {
+            // a file taken by name is served from the install basert records it in
             (None, Some(file)) => installed_file(&list, id, file),
+            (None, None) => {
+                // Asked before the pull, where there was one. Else it is asked now, where its answer can change
+                // the choice, of the catalog basert has: a lookup told to stay offline stays off the network.
+                let planned = planned.or_else(|| default_q4_among_several(&list, id).then(|| plan(&tool, &pull_args(pull, id, None, ""), id, true)).flatten());
+                served_path(&list, id, planned.as_deref())
+            }
             _ => installed_path(&list, id, variant),
         }
         .map_err(|why| if pull.offline { format!("{why} (offline: nothing was pulled)") } else { why })
@@ -252,29 +266,33 @@ fn staging_dir(id: &str) -> std::path::PathBuf {
     models_dir().join(".src").join("hf").join(format!("models--{}", id.replace('/', "--")))
 }
 
+/// What `basert` printed, when it ran and succeeded.
+fn said(basert: &mut std::process::Command) -> Option<String> {
+    let out = basert.output().ok().filter(|o| o.status.success())?;
+    Some(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+/// The variant of `id` that basert says `basert pull <args>` takes: [`planned_variant`] of its `--dry-run`. Which of
+/// an id's variants a pull takes is basert's call (the bundle of the machine's own backend before the one for every
+/// backend, of the width `--target` names or else q4), so basert is asked and its rule is not copied. `cached` keeps
+/// basert to the catalog it has (`BASERT_CATALOG_OFFLINE`), for a lookup that is to stay off the network.
+fn plan(tool: &std::path::Path, args: &[String], id: &str, cached: bool) -> Option<String> {
+    let mut basert = std::process::Command::new(tool);
+    basert.arg("pull").args(args).arg("--dry-run");
+    if cached {
+        basert.env("BASERT_CATALOG_OFFLINE", "1");
+    }
+    planned_variant(&said(&mut basert)?, id)
+}
+
 /// What a pull of `id` fetches, in bytes, for its progress bar: a catalog model's `.base` as
-/// `basert list --remote` sizes it, or a raw Hub repository's weights as the Hub lists them.
-/// `args` are what follows `basert pull` for it. Which of a catalog id's variants a pull takes
-/// is basert's call (the bundle of the machine's own backend before the one for every backend,
-/// of the width `--target` names or else q4), so basert is asked: the variant its plan names is
-/// the one sized. Best effort: a listing that fails leaves the bar without a total.
-fn expected_bytes(
-    tool: &std::path::Path,
-    args: &[String],
-    id: &str,
-    variant: Option<&str>,
-    file: Option<&str>,
-    revision: Option<&str>,
-) -> Option<u64> {
-    let said = |basert: &mut std::process::Command| basert.output().ok().filter(|o| o.status.success()).map(|o| String::from_utf8_lossy(&o.stdout).into_owned());
-    if let Some(remote) = said(std::process::Command::new(tool).args(["list", "--remote", "--json"])) {
-        // a file named is the file; an id the catalog does not hold has no variant to ask after
-        let planned = (file.is_none() && catalog_holds(&remote, id))
-            .then(|| said(std::process::Command::new(tool).arg("pull").args(args).arg("--dry-run")))
-            .flatten()
-            .and_then(|plan| planned_variant(&plan, id));
-        let by_plan = planned.and_then(|planned| catalog_size(&remote, id, Some(&planned), None));
-        if let Some(bytes) = by_plan.or_else(|| catalog_size(&remote, id, variant, file)) {
+/// `basert list --remote --json` (`remote`) sizes it, or a raw Hub repository's weights as the
+/// Hub lists them. The catalog row sized is the variant basert plans to take (`planned`), where
+/// it named one. Best effort: a listing that fails leaves the bar without a total.
+fn expected_bytes(remote: Option<&str>, planned: Option<&str>, id: &str, variant: Option<&str>, file: Option<&str>, revision: Option<&str>) -> Option<u64> {
+    if let Some(remote) = remote {
+        let by_plan = planned.and_then(|planned| catalog_size(remote, id, Some(planned), None));
+        if let Some(bytes) = by_plan.or_else(|| catalog_size(remote, id, variant, file)) {
             return Some(bytes);
         }
     }
@@ -311,7 +329,7 @@ fn planned_variant(plan: &str, id: &str) -> Option<String> {
 /// The size `basert list --remote --json` gives the catalog's `id[:variant]` (or its `file`):
 /// the variant named (a size names the file of that size), else `default-q4`, else the Medium
 /// of a release in sizes, else the sole entry. A bare id's is right only where basert takes
-/// that one: [`expected_bytes`] names the variant basert plans to take.
+/// that one: [`expected_bytes`] is given the variant basert plans to take.
 fn catalog_size(remote_json: &str, id: &str, variant: Option<&str>, file: Option<&str>) -> Option<u64> {
     let entries: Vec<serde_json::Value> = serde_json::from_str(remote_json).ok()?;
     let mine: Vec<&serde_json::Value> = entries.iter().filter(|m| m["id"] == id && m["size_bytes"].is_u64()).collect();
@@ -442,7 +460,8 @@ fn installed_file(list_json: &str, id: &str, file: &str) -> Result<std::path::Pa
 
 /// The `.base` file `basert list --json` holds for `id`: the variant named with the id (a size
 /// names the `file-…` install of the file of that size), else the one variant installed, else
-/// `default-q4` among several, else the Medium of a release in sizes, else the first.
+/// `default-q4` among several, else the Medium of a release in sizes, else the first. Among
+/// several, a bare id is first the variant basert takes for it: [`served_path`].
 fn installed_path(list_json: &str, id: &str, variant: Option<&str>) -> Result<std::path::PathBuf, String> {
     let entries: Vec<serde_json::Value> = serde_json::from_str(list_json).map_err(|e| format!("basert list --json: {e}"))?;
     let mine: Vec<&serde_json::Value> =
@@ -466,6 +485,27 @@ fn installed_path(list_json: &str, id: &str, variant: Option<&str>) -> Result<st
         },
     };
     Ok(std::path::PathBuf::from(chosen["path"].as_str().unwrap_or_default()))
+}
+
+/// The `.base` file a bare `id` is served from: the variant basert takes for it (`planned`, as
+/// [`plan`] has it) when that one is installed, else as [`installed_path`] picks one. With the
+/// backend's own bundle installed beside `default-q4`, basert's pull takes the first, and the
+/// model served is the one pulled.
+fn served_path(list_json: &str, id: &str, planned: Option<&str>) -> Result<std::path::PathBuf, String> {
+    match planned.and_then(|planned| installed_path(list_json, id, Some(planned)).ok()) {
+        Some(taken) => Ok(taken),
+        None => installed_path(list_json, id, None),
+    }
+}
+
+/// Whether `default-q4` is one of several variants of `id` that `basert list --json` holds: where
+/// [`installed_path`] answers `default-q4` and basert may take another. It is also where basert's
+/// plan needs nothing of the Hub: the id's catalog row answers it, and an id the catalog does not
+/// hold is its installed `default-q4`. Without one, basert would list the repository to plan.
+fn default_q4_among_several(list_json: &str, id: &str) -> bool {
+    let entries: Vec<serde_json::Value> = serde_json::from_str(list_json).unwrap_or_default();
+    let mine: Vec<&serde_json::Value> = entries.iter().filter(|m| m["id"] == id && m["installed"] == true && m["path"].is_string()).collect();
+    mine.len() > 1 && mine.iter().any(|m| m["variant"] == "default-q4")
 }
 
 fn basert_tool() -> Result<std::path::PathBuf, String> {
@@ -696,7 +736,10 @@ mod tests {
 
 #[cfg(test)]
 mod pull_tests {
-    use super::{catalog_holds, catalog_size, installed_file, installed_path, needs_pull, planned_variant, pull_args, takes_size, takes_variant, Basert};
+    use super::{
+        catalog_holds, catalog_size, default_q4_among_several, expected_bytes, installed_file, installed_path, needs_pull, planned_variant, pull_args,
+        served_path, takes_size, takes_variant, Basert,
+    };
     use superfluid_adapter_kit::{Pull, Runtime};
 
     #[test]
@@ -834,8 +877,33 @@ mod pull_tests {
             {"id": "org/a", "variant": "cuda-q4mix", "size_bytes": 500, "installed": false}
         ]"#;
         assert_eq!(catalog_size(remote, "org/a", None, None), Some(400));
-        assert_eq!(catalog_size(remote, "org/a", planned_variant(fetch, "org/a").as_deref(), None), Some(500));
+        assert_eq!(expected_bytes(Some(remote), planned_variant(fetch, "org/a").as_deref(), "org/a", None, None, None), Some(500));
+        // a plan that names no variant of the catalog's leaves the size as it was read before
+        assert_eq!(expected_bytes(Some(remote), Some("file-a-medium-6583221f"), "org/a", None, None, None), Some(400));
+        assert_eq!(expected_bytes(Some(remote), None, "org/a", None, None, None), Some(400));
         assert!(catalog_holds(remote, "org/a") && !catalog_holds(remote, "org/raw") && !catalog_holds("not json", "org/a"));
+    }
+
+    #[test]
+    fn a_bare_id_is_served_from_the_variant_basert_takes() {
+        // the backend's own bundle beside the universal one: basert's pull takes the first
+        let both = list(&[("org/a", "cuda-q4mix", true), ("org/a", "default-q4", true)]);
+        assert_eq!(installed_path(&both, "org/a", None).unwrap().to_str().unwrap(), "/m/org/a/default-q4/model.base");
+        assert_eq!(served_path(&both, "org/a", Some("cuda-q4mix")).unwrap().to_str().unwrap(), "/m/org/a/cuda-q4mix/model.base");
+        assert_eq!(served_path(&both, "org/a", Some("default-q4")).unwrap().to_str().unwrap(), "/m/org/a/default-q4/model.base");
+        // a variant planned but not here (offline, never pulled), or no plan: as it was picked before
+        assert_eq!(served_path(&both, "org/a", Some("cuda-q8")).unwrap().to_str().unwrap(), "/m/org/a/default-q4/model.base");
+        assert_eq!(served_path(&both, "org/a", None).unwrap().to_str().unwrap(), "/m/org/a/default-q4/model.base");
+        let listed = list(&[("org/a", "cuda-q4mix", false), ("org/a", "default-q4", true)]);
+        assert_eq!(served_path(&listed, "org/a", Some("cuda-q4mix")).unwrap().to_str().unwrap(), "/m/org/a/default-q4/model.base");
+        assert!(served_path(&both, "org/none", Some("cuda-q4mix")).unwrap_err().contains("no installed model org/none"));
+
+        // basert is asked only where its answer can change the choice, which is also where it needs nothing of the Hub
+        assert!(default_q4_among_several(&both, "org/a"));
+        assert!(!default_q4_among_several(&listed, "org/a"), "the one installed variant is the model");
+        assert!(!default_q4_among_several(&list(&[("org/a", "cuda-q4mix", true), ("org/a", "cuda-q8", true)]), "org/a"));
+        assert!(!default_q4_among_several(&list(&[("org/a", "default-q4", true), ("org/b", "cuda-q4mix", true)]), "org/a"));
+        assert!(!default_q4_among_several("not json", "org/a"));
     }
 
     #[test]

@@ -1,5 +1,6 @@
 //! A pull's progress as the worker prints it where there is no terminal: the bytes grow as the `basert` tool fetches
-//! them, against the size of the variant the tool takes, not that of the id's `default-q4`.
+//! them, against the size of the variant the tool takes, not that of the id's `default-q4`. The model the pull
+//! answers with is the variant it fetched, though `default-q4` is installed beside it.
 //!
 //! This binary plays both parts: the test, and the `basert` tool. As the tool it is a catalog with a universal
 //! `default-q4` and a larger `cuda-q4mix`, and it takes the second, as basert does for a backend that has a bundle of
@@ -44,18 +45,26 @@ fn models() -> PathBuf {
 }
 
 fn installed() -> PathBuf {
-    models().join("basecompute").join("Qwen3-0.6B").join(TAKEN).join("model.base")
+    install_of(TAKEN)
 }
 
-/// `basert list --json`: what is installed, then with `--remote` the catalog's rows that are not.
+/// Where the tool installs `variant` of the model.
+fn install_of(variant: &str) -> PathBuf {
+    models().join("basecompute").join("Qwen3-0.6B").join(variant).join("model.base")
+}
+
+/// `basert list --json`: what is installed, by variant as basert sorts it, then with `--remote` the catalog's rows
+/// that are not.
 fn list(remote: bool) {
-    let mut rows = Vec::new();
-    let here = installed().is_file();
-    if here {
-        rows.push(serde_json::json!({"id": ID, "variant": TAKEN, "size_bytes": TAKEN_BYTES, "installed": true, "source_kind": "local", "path": installed()}));
-    }
     let catalog = [("default-q4", DEFAULT_Q4_BYTES), ("default-q8", 2 * DEFAULT_Q4_BYTES), (TAKEN, TAKEN_BYTES), ("cuda-q8", 2 * DEFAULT_Q4_BYTES)];
-    for (variant, bytes) in catalog.into_iter().filter(|(variant, _)| remote && !(here && *variant == TAKEN)) {
+    let mut rows = Vec::new();
+    let mut here: Vec<&str> = catalog.iter().map(|(variant, _)| *variant).filter(|variant| install_of(variant).is_file()).collect();
+    here.sort_unstable();
+    for variant in &here {
+        let bytes = std::fs::metadata(install_of(variant)).unwrap().len();
+        rows.push(serde_json::json!({"id": ID, "variant": variant, "size_bytes": bytes, "installed": true, "source_kind": "local", "path": install_of(variant)}));
+    }
+    for (variant, bytes) in catalog.into_iter().filter(|(variant, _)| remote && !here.contains(variant)) {
         rows.push(serde_json::json!({
             "id": ID, "variant": variant, "quant": variant, "size_bytes": bytes, "installed": false, "source_kind": "catalog",
             "file": format!("Qwen3-0.6B-{variant}.base"),
@@ -125,6 +134,10 @@ fn a_pull_counts_what_is_fetched_against_the_variant_basert_takes() {
     let bin = root.join("bin");
     std::fs::create_dir_all(&bin).unwrap();
     std::fs::copy(std::env::current_exe().expect("own path"), bin.join(format!("basert{}", std::env::consts::EXE_SUFFIX))).unwrap();
+    // The universal bundle is here from an earlier pull: not the one this pull takes, and not the one it answers with.
+    let universal = root.join("models").join("basecompute").join("Qwen3-0.6B").join("default-q4").join("model.base");
+    std::fs::create_dir_all(universal.parent().unwrap()).unwrap();
+    std::fs::write(&universal, b"BASE").unwrap();
 
     let out = Command::new(env!("CARGO_BIN_EXE_superfluid-worker-basert"))
         .args(["pull", ID])
@@ -144,7 +157,8 @@ fn a_pull_counts_what_is_fetched_against_the_variant_basert_takes() {
     let said = String::from_utf8_lossy(&out.stderr);
     assert!(out.status.success(), "the pull: {said}");
     let reply: serde_json::Value = serde_json::from_slice(&out.stdout).expect("the worker's reply");
-    assert_eq!(reply["path"], serde_json::json!(root.join("models").join("basecompute").join("Qwen3-0.6B").join(TAKEN).join("model.base")), "{reply}");
+    let fetched = root.join("models").join("basecompute").join("Qwen3-0.6B").join(TAKEN).join("model.base");
+    assert_eq!(reply["path"], serde_json::json!(fetched), "the bundle the pull fetched, not the default-q4 beside it: {reply}");
 
     // Without a terminal the worker prints a line once bytes have landed, then one every ten seconds, and a summary.
     let lines: Vec<&str> = said.lines().filter_map(|line| line.strip_prefix("pull: ")).collect();
