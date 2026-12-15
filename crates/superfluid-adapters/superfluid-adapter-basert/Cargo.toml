@@ -11,12 +11,25 @@ description = "baseRT's native engine as a superfluid runtime: libbaseRT over it
 
 [dependencies]
 superfluid-adapter-kit = { workspace = true }
-superfluid-engine-ffi = { path = "../../superfluid-engine-ffi", version = "0.2.8" }
+superfluid-engine-ffi = { path = "../../superfluid-engine-ffi", version = "0.2.9" }
 serde_json = "1"
 
 [[bin]]
 name = "superfluid-worker-basert"
 path = "src/bin/superfluid-worker-basert.rs"
+
+# The stand-in `basert` of `pull_progress` marks the file it fetches into sparse, as basert does on Windows.
+[target.'cfg(windows)'.dev-dependencies]
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_System_IO"] }
+
+# Each plays the `basert` tool as well as the test, so it has its own `main`.
+[[test]]
+name = "pull_by_id"
+harness = false
+
+[[test]]
+name = "pull_progress"
+harness = false
 
 [lints]
 workspace = true

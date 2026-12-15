@@ -1,6 +1,6 @@
 //! What installing basert fetches.
 
-use superfluid_adapter_kit::install::{fetch_json, version_key, Asset, Candidate, Host, Plan, Request, Unlisted};
+use superfluid_adapter_kit::install::{fetch_json, source_name, version_key, Asset, Candidate, Host, Plan, Request, Unlisted};
 use serde_json::Value;
 
 fn recipe() -> Value {
@@ -68,6 +68,11 @@ const ROCM_GPUS: [&str; 2] = ["gfx1151", "gfx1150"];
 /// The ROCm release the ROCm engine is linked against, which it finds at `/opt/rocm/core-<version>`.
 const ROCM_RUNTIME: &str = "10.0";
 
+/// The HIP SDK release the Windows engine is linked against. From 0.6.0 its bundle carries the SDK's hipBLAS, hipBLASLt
+/// and rocBLAS beside the engine, so the machine needs only AMD's display driver (the HIP runtime); the engine loads
+/// them from an SDK only when `BASERT_HIP_SDK` names one.
+const WINDOWS_HIP_SDK: &str = "7.2";
+
 fn platform(host: &Host) -> Result<(&'static str, &'static str), String> {
     let strix = |g: &String| ROCM_GPUS.contains(&g.as_str());
     match (host.os.as_str(), host.arch.as_str()) {
@@ -78,6 +83,15 @@ fn platform(host: &Host) -> Result<(&'static str, &'static str), String> {
         // A visibility variable names GPUs by UUID: which one is device 0 is not known here, so the engine's own check of
         // device 0 at start decides rather than a guess from the node order.
         ("linux", "x64") if host.amd_order_unknown && host.amd_gpus.iter().any(strix) => Ok(("linux-x64-rocm", "rocm")),
+        // Windows: the same Strix engine on the display driver's HIP runtime. A HIP SDK's hipInfo lists the GPUs in HIP's
+        // order; without one the display adapters name them, and with more than one AMD GPU which is device 0 is the
+        // engine's own check at start to settle.
+        ("windows", "x64") if host.hip_driver && !host.amd_order_unknown && host.amd_gpus.first().is_some_and(strix) => Ok(("windows-x64-rocm", "rocm")),
+        ("windows", "x64") if host.hip_driver && host.amd_order_unknown && host.amd_gpus.iter().any(strix) => Ok(("windows-x64-rocm", "rocm")),
+        // A Strix GPU without the driver's HIP runtime: the driver is what to install.
+        ("windows", "x64") if !host.hip_driver && host.amd_gpus.iter().any(strix) => Err(windows_driver_missing(host)),
+        // With no GPU named, one was not found unsupported: on a machine with AMD's driver or an SDK, say what is missing.
+        ("windows", "x64") if host.amd_gpus.is_empty() && (host.hip_driver || !windows_sdks(host).is_empty()) => Err(windows_gpu_unnamed(host)),
         ("linux", "x64") if host.amd_gpus.iter().any(strix) => {
             let i = host.amd_gpus.iter().position(strix).unwrap_or(0);
             // HIP_VISIBLE_DEVICES counts the GPUs ROCR_VISIBLE_DEVICES leaves, not the order an earlier HIP list made.
@@ -89,16 +103,117 @@ fn platform(host: &Host) -> Result<(&'static str, &'static str), String> {
             ))
         }
         _ => Err(format!(
-            "baseRT publishes engines for Apple silicon, for Linux arm64 with an NVIDIA GPU, and for Linux x86-64 with an AMD \
-             Strix Halo or Strix Point GPU ({}); this is {}",
+            "baseRT publishes engines for Apple silicon, for Linux arm64 with an NVIDIA GPU, and for Linux and Windows x86-64 \
+             with an AMD Strix Halo or Strix Point GPU ({}); this is {}",
             ROCM_GPUS.join(", "),
             host.describe()
         )),
     }
 }
 
+/// Why a Windows machine with a Strix GPU cannot take the engine: the display driver's HIP runtime, which it runs on,
+/// is not here.
+fn windows_driver_missing(host: &Host) -> String {
+    format!(
+        "baseRT's ROCm engine for Windows runs on the HIP runtime AMD's display driver installs (amdhip64_7.dll in System32), \
+         which is not here: install or update AMD's display driver (AMD Software: Adrenalin Edition, https://www.amd.com/en/support), \
+         then `superfluid runtime install basert` again; this is {}",
+        host.describe()
+    )
+}
+
+/// Why a Windows machine with AMD's display driver or a HIP SDK has no GPU named: the part that is missing, which the
+/// engine needs as well.
+fn windows_gpu_unnamed(host: &Host) -> String {
+    let runs_on = format!("runs on an AMD Strix Halo or Strix Point GPU ({})", ROCM_GPUS.join(", "));
+    let sdks = windows_sdks(host);
+    let (here, are) = (sdks.join(" and "), if sdks.len() == 1 { "is" } else { "are" });
+    let again = "then `superfluid runtime install basert` again";
+    if sdks.is_empty() {
+        format!(
+            "AMD's display driver is here, but Windows lists no AMD GPU among its display adapters, and baseRT's ROCm engine \
+             for Windows {runs_on}; this is {}",
+            host.describe()
+        )
+    } else if !host.hip_driver {
+        format!(
+            "AMD's {here} {are} here, but the display driver's HIP runtime (amdhip64_7.dll in System32) is not, and baseRT's \
+             ROCm engine for Windows runs on it: install or update AMD's display driver (AMD Software: Adrenalin Edition), {again}. \
+             The engine {runs_on}; this is {}",
+            host.describe()
+        )
+    } else {
+        format!(
+            "AMD's display driver and {here} are here, but neither hipInfo nor Windows' display adapters name an AMD GPU, and \
+             baseRT's ROCm engine for Windows {runs_on}; this is {}",
+            host.describe()
+        )
+    }
+}
+
+/// The HIP SDKs on a Windows host, each as it is told from the others: by its release, or by its directory when that
+/// is not named for one (an SDK the environment names may be anywhere). The named one is first; a directory that is
+/// named and has neither library in it is no SDK.
+fn windows_sdks(host: &Host) -> Vec<String> {
+    let named = host.hip_sdk_named.as_ref().map(|(_, sdk)| sdk).filter(|sdk| sdk.hipblas || sdk.hipblaslt);
+    let mut told: Vec<String> = Vec::new();
+    for sdk in named.into_iter().chain(&host.hip_sdks) {
+        let one = match &sdk.release {
+            Some(release) => format!("HIP SDK {release}"),
+            None => format!("HIP SDK in {}", sdk.dir.display()),
+        };
+        if !told.contains(&one) {
+            told.push(one);
+        }
+    }
+    told
+}
+
+/// What is wrong with the HIP SDK baseRT's Windows engine is told to load, or None when it is told none or one it will
+/// load. The bundle carries hipBLAS, hipBLASLt and rocBLAS beside the engine, which loads them from there; only
+/// `BASERT_HIP_SDK` sends it to an SDK instead (`bin\hipblaslt.dll` and `bin\hipblas.dll`, from that one directory,
+/// with no other place to look). `HIP_PATH`, which the SDK's installer sets, no longer does.
+fn windows_sdk_missing(host: &Host) -> Option<String> {
+    let (var, sdk) = host.hip_sdk_named.as_ref().filter(|(var, _)| var == "BASERT_HIP_SDK")?;
+    let again = "then `superfluid runtime install basert` again";
+    let here = host.describe();
+    let dir = sdk.dir.display();
+    let from = format!(
+        "baseRT's ROCm engine for Windows loads hipBLAS and hipBLASLt from the directory {var} names when it is set (its \
+         bundle carries them otherwise)"
+    );
+    let unset = format!("or unset {var} to use the bundle's own");
+    if !sdk.hipblas && !sdk.hipblaslt {
+        return Some(format!(
+            "{from}, and {var} names {dir}, where there is no HIP SDK (neither bin\\hipblas.dll nor bin\\hipblaslt.dll): point {var} \
+             at the HIP SDK {WINDOWS_HIP_SDK}, {unset}, {again}; this is {here}"
+        ));
+    }
+    let lacks = match (sdk.hipblas, sdk.hipblaslt) {
+        (false, true) => Some(r"bin\hipblas.dll"),
+        (true, false) => Some(r"bin\hipblaslt.dll"),
+        _ => None,
+    };
+    if let Some(dll) = lacks {
+        return Some(format!(
+            "{from}, both from that one directory, and {var} names {dir}, which has no {dll}: repair or reinstall that SDK, \
+             {unset}, {again}; this is {here}"
+        ));
+    }
+    match sdk.release.as_deref() {
+        Some(release) if release != WINDOWS_HIP_SDK => Some(format!(
+            "{from}, and {var} names the HIP SDK {release} ({dir}): point {var} at the HIP SDK {WINDOWS_HIP_SDK}, {unset}, {again}; \
+             this is {here}"
+        )),
+        _ => None,
+    }
+}
+
 /// What a release's engine needs here beyond itself: for the ROCm engine, AMD's ROCm runtime where it was linked to find it.
 fn runtime_missing(host: &Host, backend: &str) -> Option<String> {
+    if backend == "rocm" && host.os == "windows" {
+        return windows_sdk_missing(host);
+    }
     (backend == "rocm" && !host.rocm_runtimes.iter().any(|v| v == ROCM_RUNTIME)).then(|| {
         format!(
             "baseRT's ROCm engine runs on AMD's ROCm {ROCM_RUNTIME} runtime, which it finds at /opt/rocm/core-{ROCM_RUNTIME}, and this is {}: \
@@ -235,7 +350,7 @@ pub fn plan_with(req: &Request, host: &Host, pins: &[Pin], releases: &Value) -> 
     let pin_of = |v: &str| pins.iter().find(|p| p.version == v);
     let pin = |v: &str| pin_of(v).and_then(|p| p.assets.iter().find(|a| a.name == engine(v))).cloned();
     if let Some(from) = &req.from {
-        let name = from.rsplit('/').next().unwrap_or(from).to_string();
+        let name = source_name(from, host.os == "windows").to_string();
         let version = req.version.clone().or_else(|| version_of(&name)).unwrap_or_else(|| "custom".into());
         let abi = pin_of(&version).and_then(|p| p.abi);
         refuse_untested(&version, abi)?;
@@ -622,7 +737,7 @@ mod tests {
         for gpus in [vec!["gfx1100".to_string()], vec![]] {
             let other = Host { amd_gpus: gpus, ..strix("gfx1151") };
             let e = plan_with(&Request::default(), &other, &pinned, &releases).unwrap_err();
-            assert!(e.contains("for Linux x86-64 with an AMD Strix Halo or Strix Point GPU (gfx1151, gfx1150); this is Linux x64"), "{e}");
+            assert!(e.contains("for Linux and Windows x86-64 with an AMD Strix Halo or Strix Point GPU (gfx1151, gfx1150); this is Linux x64"), "{e}");
         }
         // The engine opens HIP device 0, the first of Host.amd_gpus: a Strix GPU behind another AMD GPU is named, not admitted.
         let behind = Host { amd_gpus: vec!["gfx1100".into(), "gfx1151".into()], ..strix("gfx1151") };
@@ -651,7 +766,7 @@ mod tests {
         // Linux x86-64 without a Strix GPU has no baseRT engine, asked for by backend or not.
         let other = Host { amd_gpus: vec!["gfx1100".into()], ..strix("gfx1151") };
         let e = plan_with(&asked, &other, &pinned, &Value::Null).unwrap_err();
-        assert!(e.contains("for Linux x86-64 with an AMD Strix Halo or Strix Point GPU (gfx1151, gfx1150); this is Linux x64"), "{e}");
+        assert!(e.contains("for Linux and Windows x86-64 with an AMD Strix Halo or Strix Point GPU (gfx1151, gfx1150); this is Linux x64"), "{e}");
     }
 
     /// A Strix machine as detection sees it: the driver's GPUs in node order, then ROCR_VISIBLE_DEVICES and
@@ -695,7 +810,7 @@ mod tests {
         for arch in ["x64", "arm64"] {
             let linux = Host { os: "linux".into(), arch: arch.into(), ..Host::default() };
             let e = plan_with(&Request::default(), &linux, &[], &json!([])).unwrap_err();
-            assert!(e.starts_with("baseRT publishes engines for Apple silicon, for Linux arm64 with an NVIDIA GPU, and for Linux x86-64 with an AMD"), "{e}");
+            assert!(e.starts_with("baseRT publishes engines for Apple silicon, for Linux arm64 with an NVIDIA GPU, and for Linux and Windows x86-64 with an AMD"), "{e}");
             assert!(e.ends_with(&format!("; this is Linux {arch}")), "{e}");
         }
         let from = Request { from: Some("/x/basert-engine-macos-arm64-0.0.1.tar.gz".into()), untested: true, ..Request::default() };
@@ -704,5 +819,203 @@ mod tests {
         let pins = [pin("0.0.1", None, "ab")];
         let p = &plan_with(&Request { from: Some("https://mirror/basert-engine-macos-arm64-0.0.1.tar.gz".into()), ..from }, &mac(), &pins, &Value::Null).unwrap()[0];
         assert_eq!(p.assets[0].sha256.as_deref(), Some("ab"), "a pinned engine is checked fetched from anywhere");
+    }
+
+    /// A Windows machine with `gfx` as its GPU and each of `sdks` installed whole in the installer's place.
+    fn windows_strix(gfx: &str, sdks: &[&str]) -> Host {
+        use superfluid_adapter_kit::install::HipSdk;
+        let installed = |release: &&str| HipSdk {
+            release: Some(release.to_string()),
+            dir: std::path::Path::new(r"C:\Program Files\AMD\ROCm").join(release),
+            hipblas: true,
+            hipblaslt: true,
+        };
+        Host {
+            os: "windows".into(),
+            arch: "x64".into(),
+            hip_driver: true,
+            amd_gpus: vec![gfx.into()],
+            rocm_runtimes: sdks.iter().map(|s| s.to_string()).collect(),
+            hip_sdks: sdks.iter().map(installed).collect(),
+            ..Host::default()
+        }
+    }
+
+    fn windows_pin(v: &str) -> Pin {
+        let name = format!("basert-engine-windows-x64-rocm-{v}.tar.gz");
+        Pin { version: v.to_string(), abi: Some(abi()), assets: vec![Asset { url: format!("https://pinned/{name}"), name, sha256: Some("ab".into()), size: Some(10) }] }
+    }
+
+    #[test]
+    fn windows_on_a_strix_gpu_takes_the_windows_rocm_engine() {
+        for gfx in ROCM_GPUS {
+            assert_eq!(platform(&windows_strix(gfx, &["7.2"])).unwrap(), ("windows-x64-rocm", "rocm"), "{gfx}");
+        }
+        let other = windows_strix("gfx1100", &["7.2"]);
+        assert!(platform(&other).unwrap_err().contains("Linux and Windows x86-64"), "a GPU it has no kernels for is named");
+    }
+
+    #[test]
+    fn the_windows_engine_needs_no_hip_sdk() {
+        // The bundle carries hipBLAS, hipBLASLt and rocBLAS: no SDK, another release, or the one it was built with.
+        for sdks in [&[][..], &["6.4"], &["7.2"]] {
+            assert_eq!(runtime_missing(&windows_strix("gfx1151", sdks), "rocm"), None, "{sdks:?}");
+        }
+    }
+
+    #[test]
+    fn a_windows_path_names_the_bundle_by_its_file() {
+        let host = windows_strix("gfx1151", &["7.2"]);
+        let bundle = "basert-engine-windows-x64-rocm-0.6.0.tar.gz";
+        for src in [format!(r"C:\Downloads\{bundle}"), format!(r".\files\{bundle}"), format!("C:/Downloads/{bundle}")] {
+            let req = Request { from: Some(src.clone()), untested: true, ..Request::default() };
+            let p = &plan_with(&req, &host, &[], &Value::Null).unwrap()[0];
+            assert_eq!((p.version.as_str(), p.install.as_str()), ("0.6.0", "0.6.0-rocm"), "{src}");
+            assert_eq!((p.assets[0].name.as_str(), p.assets[0].url.as_str()), (bundle, src.as_str()), "the file's name is staged; the path is the source");
+        }
+        // A pinned bundle named by a Windows path is the pinned one: checked against the pin's digest, and installed
+        // without --untested when the pin states the ABI this build drives.
+        let pinned = Pin {
+            version: "0.6.0".into(),
+            abi: Some(abi()),
+            assets: vec![Asset { url: format!("https://pinned/{bundle}"), name: bundle.into(), sha256: Some("ab".into()), size: Some(10) }],
+        };
+        let req = Request { from: Some(format!(r"C:\Downloads\{bundle}")), ..Request::default() };
+        let p = &plan_with(&req, &host, &[pinned], &Value::Null).unwrap()[0];
+        assert_eq!((p.assets[0].sha256.as_deref(), p.assets[0].size, p.tested), (Some("ab"), Some(10), true));
+    }
+
+    #[test]
+    fn windows_with_the_display_driver_alone_takes_the_engine() {
+        // AMD's display driver and a Strix GPU its display adapters name, no HIP SDK: the engine installs.
+        let driver_only = Host { os: "windows".into(), arch: "x64".into(), hip_driver: true, vulkan: true, amd_gpus: vec!["gfx1151".into()], ..Host::default() };
+        let pins = [windows_pin("0.6.0")];
+        let bundle = r"C:\Downloads\basert-engine-windows-x64-rocm-0.6.0.tar.gz";
+        for req in [
+            Request { version: Some("0.6.0".into()), ..Request::default() },
+            Request { from: Some(bundle.into()), untested: true, ..Request::default() },
+        ] {
+            assert_eq!(plan_with(&req, &driver_only, &pins, &Value::Null).unwrap()[0].install, "0.6.0-rocm", "{req:?}");
+        }
+        let here = &versions_with(&driver_only, &[windows_pin("0.6.0")])[0].here;
+        assert!(here.is_ok(), "{here:?}");
+        // Two AMD GPUs the display adapters name, in no known HIP order: a Strix one among them is enough here, and the
+        // engine's own check of device 0 decides at start.
+        let two = Host { amd_gpus: vec!["pci 1002:73bf".into(), "gfx1151".into()], amd_order_unknown: true, ..driver_only.clone() };
+        assert_eq!(platform(&two).unwrap(), ("windows-x64-rocm", "rocm"));
+        // A Strix GPU and no display driver: the driver is what is missing, with where to get it.
+        let no_driver = Host { hip_driver: false, ..driver_only.clone() };
+        let e = plan_with(&Request::default(), &no_driver, &[], &json!([])).unwrap_err();
+        assert!(e.contains("amdhip64_7.dll") && e.contains("AMD Software: Adrenalin Edition") && e.contains("amd.com/en/support"), "{e}");
+        assert!(!e.contains("HIP SDK"), "the SDK is not asked for: {e}");
+        // The driver and no AMD GPU listed: said so, without sending anyone to the SDK.
+        let unnamed = Host { amd_gpus: Vec::new(), ..driver_only.clone() };
+        let e = plan_with(&Request::default(), &unnamed, &[], &json!([])).unwrap_err();
+        assert!(e.contains("no AMD GPU among its display adapters") && !e.contains("install the HIP SDK"), "{e}");
+        // A GPU that was named and has no kernels in the engine is still refused as one, SDK or no SDK.
+        for sdks in [&["7.2"][..], &[]] {
+            let e = plan_with(&Request::default(), &windows_strix("gfx1100", sdks), &[], &json!([])).unwrap_err();
+            assert!(e.starts_with("baseRT publishes engines for") && e.contains("AMD gfx1100"), "{e}");
+        }
+        // And a Windows machine with nothing of AMD's is not sent anywhere.
+        let plain = Host { os: "windows".into(), arch: "x64".into(), vulkan: true, ..Host::default() };
+        let e = plan_with(&Request::default(), &plain, &[], &json!([])).unwrap_err();
+        assert!(e.starts_with("baseRT publishes engines for") && e.ends_with("this is Windows x64, Vulkan"), "{e}");
+    }
+
+    #[test]
+    fn only_basert_hip_sdk_sends_the_windows_engine_to_an_sdk() {
+        use superfluid_adapter_kit::install::windows_host;
+        // Directories as a Windows machine has them, read as `Host::detect` reads them; the GPU is given.
+        let root = std::env::temp_dir().join(format!("superfluid-basert-windows-sdk-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (system32, program_files) = (root.join("System32"), root.join("Program Files"));
+        std::fs::create_dir_all(&system32).unwrap();
+        std::fs::write(system32.join("amdhip64_7.dll"), "x").unwrap();
+        let installed = program_files.join("AMD").join("ROCm");
+        let sdk = |at: &std::path::Path, libraries: &[&str]| {
+            let _ = std::fs::remove_dir_all(at);
+            std::fs::create_dir_all(at.join("bin")).unwrap();
+            for dll in libraries {
+                std::fs::write(at.join("bin").join(dll), "x").unwrap();
+            }
+        };
+        let both = ["hipblas.dll", "hipblaslt.dll"];
+        let host = |named: Option<(&str, std::path::PathBuf)>| {
+            let windows = Host { os: "windows".into(), arch: "x64".into(), ..Host::default() };
+            Host { amd_gpus: vec!["gfx1151".into()], ..windows_host(windows, &system32, &program_files, named, &[]) }
+        };
+        let pins = [windows_pin("0.6.0")];
+        let release = |host: &Host| plan_with(&Request { version: Some("0.6.0".into()), ..Request::default() }, host, &pins, &Value::Null);
+
+        // No SDK anywhere: the release installs.
+        assert_eq!(release(&host(None)).unwrap()[0].install, "0.6.0-rocm");
+        // HIP_PATH left by an SDK since removed, or naming another release: the engine no longer reads it.
+        sdk(&installed.join("7.3"), &both);
+        for named in [installed.join("7.1"), installed.join("7.3")] {
+            assert_eq!(release(&host(Some(("HIP_PATH", named.clone())))).unwrap()[0].install, "0.6.0-rocm", "{}", named.display());
+        }
+        // BASERT_HIP_SDK sends the engine to that directory and nowhere else: one with no SDK, half of one, or another
+        // release is refused, with the variable, the directory and both ways out.
+        let nowhere = root.join("nowhere");
+        let e = release(&host(Some(("BASERT_HIP_SDK", nowhere.clone())))).unwrap_err();
+        assert!(e.contains("BASERT_HIP_SDK names") && e.contains(&nowhere.display().to_string()) && e.contains("no HIP SDK"), "{e}");
+        assert!(e.contains("unset BASERT_HIP_SDK to use the bundle's own"), "{e}");
+        sdk(&installed.join("7.2"), &["hipblaslt.dll"]);
+        let e = release(&host(Some(("BASERT_HIP_SDK", installed.join("7.2"))))).unwrap_err();
+        assert!(e.contains(r"no bin\hipblas.dll") && e.contains("BASERT_HIP_SDK"), "{e}");
+        let e = release(&host(Some(("BASERT_HIP_SDK", installed.join("7.3"))))).unwrap_err();
+        assert!(e.contains("BASERT_HIP_SDK names the HIP SDK 7.3") && e.contains("HIP SDK 7.2"), "{e}");
+        // A whole 7.2, or a whole SDK in a directory not named for a release, is taken.
+        sdk(&installed.join("7.2"), &both);
+        assert!(release(&host(Some(("BASERT_HIP_SDK", installed.join("7.2"))))).is_ok());
+        sdk(&root.join("sdk"), &both);
+        assert!(release(&host(Some(("BASERT_HIP_SDK", root.join("sdk"))))).is_ok());
+        // A bundle named with --from: none of this stands in its way.
+        let bundle = Request { from: Some(r"C:\Downloads\basert-engine-windows-x64-rocm-0.6.0.tar.gz".into()), untested: true, ..Request::default() };
+        assert_eq!(plan_with(&bundle, &host(Some(("BASERT_HIP_SDK", nowhere))), &pins, &Value::Null).unwrap()[0].install, "0.6.0-rocm");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn an_sdk_without_the_display_driver_is_told_the_driver_is_missing() {
+        use superfluid_adapter_kit::install::windows_host;
+        // A whole SDK that HIP_PATH or BASERT_HIP_SDK names, in a directory with no release in its name, and no GPU
+        // named (here: none is given, as on a machine whose display adapters list none).
+        let root = std::env::temp_dir().join(format!("superfluid-basert-unversioned-sdk-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (system32, program_files, my_sdk) = (root.join("System32"), root.join("Program Files"), root.join("mySdk"));
+        std::fs::create_dir_all(&system32).unwrap();
+        std::fs::create_dir_all(my_sdk.join("bin")).unwrap();
+        for dll in ["hipblas.dll", "hipblaslt.dll"] {
+            std::fs::write(my_sdk.join("bin").join(dll), "x").unwrap();
+        }
+        let host = |driver: bool, named: Option<(&str, std::path::PathBuf)>| {
+            let dll = system32.join("amdhip64_7.dll");
+            match driver {
+                true => std::fs::write(&dll, "x").unwrap(),
+                false => drop(std::fs::remove_file(&dll)),
+            }
+            windows_host(Host { os: "windows".into(), arch: "x64".into(), ..Host::default() }, &system32, &program_files, named, &[])
+        };
+        let refusal = |host: &Host| plan_with(&Request::default(), host, &[], &json!([])).unwrap_err();
+        let at = my_sdk.display().to_string();
+        for var in ["HIP_PATH", "BASERT_HIP_SDK"] {
+            // With the display driver: no GPU is named, and the SDK is not what is missing.
+            let with_driver = host(true, Some((var, my_sdk.clone())));
+            assert!(with_driver.rocm_runtimes.is_empty() && with_driver.amd_gpus.is_empty(), "{with_driver:?}");
+            let e = refusal(&with_driver);
+            assert!(e.contains("name an AMD GPU") && e.contains(&at), "{var}: {e}");
+            assert!(!e.contains("install the HIP SDK"), "{var}: {e}");
+            // Without it: the driver is what is missing, and the machine is not refused as one with nothing of AMD's.
+            let e = refusal(&host(false, Some((var, my_sdk.clone()))));
+            assert!(e.contains("amdhip64_7.dll") && e.contains("display driver") && e.contains(&at), "{var}: {e}");
+            assert!(!e.starts_with("baseRT publishes engines for"), "{var}: {e}");
+        }
+        // A directory named with no SDK in it is no SDK: with the driver no GPU is named, without it nothing of AMD's is here.
+        let nowhere = root.join("gone");
+        assert!(refusal(&host(true, Some(("HIP_PATH", nowhere.clone())))).contains("no AMD GPU among its display adapters"));
+        assert!(refusal(&host(false, Some(("HIP_PATH", nowhere)))).starts_with("baseRT publishes engines for"));
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

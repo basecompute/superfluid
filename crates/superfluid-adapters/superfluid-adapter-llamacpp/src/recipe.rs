@@ -1,6 +1,6 @@
 //! What installing llama.cpp fetches.
 
-use superfluid_adapter_kit::install::{fetch_json, version_key, Asset, Host, Plan, Request};
+use superfluid_adapter_kit::install::{fetch_json, source_name, version_key, Asset, Host, Plan, Request};
 use serde_json::{json, Value};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -233,7 +233,7 @@ pub fn plan(req: &Request, host: &Host) -> Result<Vec<Plan>, String> {
     };
 
     if let Some(from) = &req.from {
-        let name = from.rsplit('/').next().unwrap_or(from).to_string();
+        let name = source_name(from, host.os == "windows").to_string();
         let parsed = parse_name(&name);
         let version = req.version.clone().or_else(|| parsed.as_ref().map(|a| a.version.clone())).unwrap_or_else(|| "custom".into());
         untested(&version)?;
@@ -390,6 +390,46 @@ mod tests {
         assert!(cuda[0].backend.starts_with("cuda-13."), "{}", cuda[0].backend);
         let names: Vec<&str> = cuda[0].assets.iter().map(|a| a.name.as_str()).collect();
         assert!(names.len() == 2 && names[1].starts_with("cudart-llama-bin-win-cuda-13."), "{names:?}");
+    }
+
+    #[test]
+    fn windows_with_the_amd_display_driver_takes_vulkan_and_rocm_only_by_name() {
+        // System32 as AMD's display driver leaves it, read as `Host::detect` reads it: the driver's HIP runtime, which
+        // baseRT's engine runs on, and the Vulkan loader.
+        let root = std::env::temp_dir().join(format!("superfluid-llamacpp-amd-windows-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let system32 = root.join("System32");
+        std::fs::create_dir_all(&system32).unwrap();
+        for dll in ["amdhip64_7.dll", "vulkan-1.dll"] {
+            std::fs::write(system32.join(dll), "x").unwrap();
+        }
+        let mut win = superfluid_adapter_kit::install::windows_host(host("windows", "x64"), &system32, &root.join("Program Files"), None, &[]);
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(win.vulkan, "{win:?}");
+        assert_eq!(backends(&plan(&Request::default(), &win).unwrap()), ["vulkan", "cpu"], "the driver alone");
+        // With the HIP SDK and a Strix GPU as well, which is what baseRT's engine asks for: the same.
+        win.rocm_runtimes = vec!["7.2".into()];
+        win.amd_gpus = vec!["gfx1151".into()];
+        let plans = plan(&Request::default(), &win).unwrap();
+        assert_eq!(backends(&plans), ["vulkan", "cpu"], "the driver, the HIP SDK and a Strix GPU");
+        assert!(plans[0].why.ends_with("a Vulkan driver"), "{}", plans[0].why);
+        // The ROCm build is still taken when it is named.
+        let rocm = plan(&Request { backend: Some("rocm".into()), ..Request::default() }, &win).unwrap();
+        assert!(backends(&rocm).len() == 1 && rocm[0].backend.starts_with("rocm-"), "{:?}", backends(&rocm));
+        assert!(rocm[0].assets[0].name.contains("-bin-win-rocm-") && rocm[0].assets[0].name.ends_with("-x64.zip"), "{:?}", rocm[0].assets);
+    }
+
+    #[test]
+    fn a_windows_path_names_the_archive_by_its_file() {
+        let win = host("windows", "x64");
+        let archive = plan(&Request::default(), &win).unwrap()[0].assets[0].name.clone();
+        let version = tested_on("windows-x64")[0].clone();
+        for src in [format!(r"C:\Downloads\{archive}"), format!(r".\files\{archive}"), format!("C:/Downloads/{archive}")] {
+            let p = &plan(&Request { from: Some(src.clone()), ..Request::default() }, &win).unwrap()[0];
+            assert_eq!((p.version.as_str(), p.backend.as_str()), (version.as_str(), "cpu"), "{src}");
+            assert_eq!((p.assets[0].name.as_str(), p.assets[0].url.as_str()), (archive.as_str(), src.as_str()), "the file's name is staged; the path is the source");
+            assert!(p.assets[0].sha256.is_some(), "a tested archive is checked against the recipe's digest: {src}");
+        }
     }
 
     #[test]

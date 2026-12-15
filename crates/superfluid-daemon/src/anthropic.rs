@@ -234,7 +234,7 @@ fn normalize(req: &MessagesRequest) -> Result<blocks::BlockPrompt, DaemonError> 
     })
 }
 
-fn blocks_of(events: &[crate::CommittedEvent]) -> (Vec<serde_json::Value>, bool) {
+fn blocks_of(events: &[crate::CommittedEvent], message_id: &str) -> (Vec<serde_json::Value>, bool) {
     let mut blocks: Vec<serde_json::Value> = Vec::new();
     let mut had_tool = false;
     let mut cur_channel: Option<u32> = None;
@@ -274,7 +274,7 @@ fn blocks_of(events: &[crate::CommittedEvent]) -> (Vec<serde_json::Value>, bool)
                     serde_json::from_str(arguments).unwrap_or(serde_json::json!({}));
                 blocks.push(serde_json::json!({
                     "type": "tool_use",
-                    "id": format!("toolu_{}", e.event_id),
+                    "id": tool_use_id(message_id, e.event_id),
                     "name": name,
                     "input": input,
                 }));
@@ -309,10 +309,20 @@ fn usage_json(usage: &crate::generation_output::Usage, pinned: u64) -> serde_jso
     serde_json::json!({"input_tokens":prompt - read - created,"cache_creation_input_tokens":created,"cache_read_input_tokens":read,"output_tokens":usage.completion})
 }
 
-fn next_id() -> String {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static N: AtomicU64 = AtomicU64::new(1);
-    format!("msg_superfluid_{}", N.fetch_add(1, Ordering::Relaxed))
+/// A fresh `msg_` id: 96 random bits, so no message repeats the id of another, from this run of
+/// the server or an earlier one.
+fn new_message_id() -> std::io::Result<String> {
+    let mut buf = [0u8; 12];
+    crate::sys::random(&mut buf)?;
+    Ok(format!("msg_{}", buf.iter().map(|b| format!("{b:02x}")).collect::<String>()))
+}
+
+/// The id of the tool call committed as `event_id` in the message `message_id`. Event ids start
+/// over with each request, so the event id alone repeats down a conversation, and a client that
+/// tells tool calls apart by id (Claude Code does) drops the later ones. The message's random
+/// part keeps the id to this one call.
+fn tool_use_id(message_id: &str, event_id: u64) -> String {
+    format!("toolu_{}_{event_id}", message_id.trim_start_matches("msg_"))
 }
 
 pub(crate) async fn messages(
@@ -343,7 +353,10 @@ pub(crate) async fn messages(
         Ok(pair) => pair,
         Err(resp) => return resp,
     };
-    let id = next_id();
+    let id = match new_message_id() {
+        Ok(id) => id,
+        Err(e) => return error_response(StatusCode::INTERNAL_SERVER_ERROR, format!("message id: {e}")),
+    };
 
     if req.stream {
         return messages_stream(daemon, model_name, req, id, st.sampling, qos, breakpoints, key.map(|k| k.0)).await;
@@ -386,7 +399,7 @@ async fn messages_complete(
         Err(crate::inference::RunError::Worker(e)) => return error_response(StatusCode::INTERNAL_SERVER_ERROR, e),
     };
     let usage = usage_json(&usage, pinned);
-    let (content, had_tool) = blocks_of(&out.events);
+    let (content, had_tool) = blocks_of(&out.events, &id);
     let json = serde_json::json!({
         "id": id,
         "type": "message",
@@ -405,6 +418,7 @@ async fn messages_complete(
 }
 
 struct BlockStream {
+    message_id: String,
     index: i64,
     open: bool,
     open_channel: Option<u32>,
@@ -414,8 +428,9 @@ struct BlockStream {
 type SseEvents = Vec<(&'static str, serde_json::Value)>;
 
 impl BlockStream {
-    fn new() -> BlockStream {
+    fn new(message_id: &str) -> BlockStream {
         BlockStream {
+            message_id: message_id.to_string(),
             index: -1,
             open: false,
             open_channel: None,
@@ -486,7 +501,7 @@ impl BlockStream {
                 self.open_block(
                     serde_json::json!({
                         "type": "tool_use",
-                        "id": format!("toolu_{event_id}"),
+                        "id": tool_use_id(&self.message_id, event_id),
                         "name": name,
                         "input": {},
                     }),
@@ -549,7 +564,7 @@ async fn messages_stream(
         Err(crate::inference::RunError::Worker(e)) => return error_response(StatusCode::INTERNAL_SERVER_ERROR, e),
     };
     let rx = blocks::stream(daemon, built, op, model, qos, max_tokens, hold);
-    let mut blocks = BlockStream::new();
+    let mut blocks = BlockStream::new(&id);
     let frames = ReceiverStream::new(rx).map(move |event| {
         match event {
             Ok(blocks::Event::Start) => vec![("message_start", serde_json::json!({
@@ -612,7 +627,7 @@ mod tests {
 
     #[test]
     fn tool_use_followed_by_text_never_double_stops() {
-        let mut b = BlockStream::new();
+        let mut b = BlockStream::new("msg_test");
         let mut all = Vec::new();
         all.extend(b.on_event(0, &gen("thinking...", channel::REASONING)));
         all.extend(b.on_event(1, &EventBody::ToolUse {
@@ -627,7 +642,7 @@ mod tests {
 
     #[test]
     fn multiple_tool_uses_in_sequence() {
-        let mut b = BlockStream::new();
+        let mut b = BlockStream::new("msg_test");
         let mut all = Vec::new();
         for i in 0..3u64 {
             all.extend(b.on_event(i, &EventBody::ToolUse {
@@ -643,7 +658,7 @@ mod tests {
 
     #[test]
     fn parse_failure_is_an_ordered_text_block() {
-        let mut b = BlockStream::new();
+        let mut b = BlockStream::new("msg_test");
         let mut all = Vec::new();
         all.extend(b.on_event(0, &gen("", channel::TOOL_CALL)));
         all.extend(b.on_event(1, &EventBody::ToolParseFailure {
@@ -662,7 +677,7 @@ mod tests {
 
     #[test]
     fn empty_slices_and_channel_flips_balance() {
-        let mut b = BlockStream::new();
+        let mut b = BlockStream::new("msg_test");
         let mut all = Vec::new();
         all.extend(b.on_event(0, &gen("", channel::REASONING)));
         all.extend(b.on_event(1, &gen("think", channel::REASONING)));
@@ -670,5 +685,46 @@ mod tests {
         all.extend(b.on_event(3, &gen("answer", channel::TEXT)));
         all.extend(b.finish());
         assert_grammar(&all);
+    }
+
+    fn tool_use() -> EventBody {
+        EventBody::ToolUse { name: "get_weather".into(), arguments: "{}".into() }
+    }
+
+    fn streamed_tool_id(message_id: &str, event_id: u64) -> String {
+        let events = BlockStream::new(message_id).on_event(event_id, &tool_use());
+        events[0].1["content_block"]["id"].as_str().expect("a tool_use block with an id").to_string()
+    }
+
+    fn returned_tool_id(message_id: &str, event_id: u64) -> String {
+        let event = crate::CommittedEvent { event_id, epoch: 0, ts_unix_ms: 0, body: tool_use() };
+        let (blocks, had_tool) = blocks_of(&[event], message_id);
+        assert!(had_tool);
+        blocks[0]["id"].as_str().expect("a tool_use block with an id").to_string()
+    }
+
+    #[test]
+    fn message_ids_do_not_repeat() {
+        let ids: std::collections::HashSet<String> = (0..64).map(|_| new_message_id().unwrap()).collect();
+        assert_eq!(ids.len(), 64);
+        for id in &ids {
+            let hex = id.strip_prefix("msg_").unwrap_or_else(|| panic!("no msg_ prefix: {id}"));
+            assert!(hex.len() == 24 && hex.bytes().all(|b| b.is_ascii_hexdigit()), "{id}");
+        }
+    }
+
+    #[test]
+    fn the_same_event_id_in_two_messages_gives_two_tool_ids() {
+        let (first, second) = (new_message_id().unwrap(), new_message_id().unwrap());
+        for tool_id in [streamed_tool_id, returned_tool_id] {
+            let (a, b) = (tool_id(&first, 9), tool_id(&second, 9));
+            assert_ne!(a, b, "event 9 of two messages");
+            assert_ne!(a, tool_id(&first, 8), "two events of one message");
+            for id in [&a, &b] {
+                let rest = id.strip_prefix("toolu_").unwrap_or_else(|| panic!("no toolu_ prefix: {id}"));
+                assert!(rest.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_'), "{id}");
+            }
+        }
+        assert_eq!(streamed_tool_id(&first, 9), returned_tool_id(&first, 9), "one form for both replies");
     }
 }

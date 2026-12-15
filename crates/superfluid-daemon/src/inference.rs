@@ -2117,15 +2117,27 @@ pub(crate) fn prompt_len(daemon: &Daemon, session: u64) -> u32 {
         .unwrap_or(0)
 }
 
-pub(crate) fn next_id() -> String {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static N: AtomicU64 = AtomicU64::new(1);
-    format!("chatcmpl-superfluid-{}", N.fetch_add(1, Ordering::Relaxed))
+/// A fresh `chatcmpl-` id: 96 random bits, so no reply repeats the id of another, from this run
+/// of the server or an earlier one.
+pub(crate) fn new_chat_id() -> Result<String, DaemonError> {
+    let mut buf = [0u8; 12];
+    crate::sys::random(&mut buf).map_err(DaemonError::Io)?;
+    Ok(format!("chatcmpl-{}", buf.iter().map(|b| format!("{b:02x}")).collect::<String>()))
 }
 
-/// Numbers a streamed generation, so a call its fragmenter opens before any of its text is
-/// committed (and so before it has an event id) still gets an id unique to this process.
-pub(crate) fn next_call_gen() -> u64 {
+/// The id of tool call `n` of the reply `reply_id`, its calls counted from 0 in the order the
+/// reply gives them. Each request runs in a session of its own, and so does each choice of a
+/// reply, with its events numbered from the same start: an id made of an event's number comes
+/// back on the next turn of a conversation, and a client that tells tool calls apart by id
+/// drops or merges the later call. The reply's random part keeps the id to this one call. The
+/// count is known when a streamed call opens, before any event of it is committed, so a stream
+/// and a whole reply name their calls alike.
+pub(crate) fn tool_call_id(reply_id: &str, n: usize) -> String {
+    format!("call_{}_{n}", reply_id.trim_start_matches("chatcmpl-"))
+}
+
+/// Numbers the text completions and the reranks of this run of the server, for their ids.
+pub(crate) fn next_reply_no() -> u64 {
     use std::sync::atomic::{AtomicU64, Ordering};
     static N: AtomicU64 = AtomicU64::new(1);
     N.fetch_add(1, Ordering::Relaxed)
@@ -2136,6 +2148,51 @@ pub(crate) fn unix_now() -> u64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod reply_id_tests {
+    use super::*;
+
+    #[test]
+    fn chat_ids_do_not_repeat() {
+        let ids: std::collections::HashSet<String> = (0..64).map(|_| new_chat_id().unwrap()).collect();
+        assert_eq!(ids.len(), 64);
+        for id in &ids {
+            let hex = id.strip_prefix("chatcmpl-").unwrap_or_else(|| panic!("no chatcmpl- prefix: {id}"));
+            assert!(hex.len() == 24 && hex.bytes().all(|b| b.is_ascii_hexdigit()), "{id}");
+        }
+    }
+
+    #[test]
+    fn the_same_call_of_two_replies_gets_two_ids() {
+        let (first, second) = (new_chat_id().unwrap(), new_chat_id().unwrap());
+        let (a, b) = (tool_call_id(&first, 0), tool_call_id(&second, 0));
+        assert_ne!(a, b, "call 0 of two replies");
+        assert_ne!(a, tool_call_id(&first, 1), "two calls of one reply");
+        for id in [&a, &b] {
+            let rest = id.strip_prefix("call_").unwrap_or_else(|| panic!("no call_ prefix: {id}"));
+            assert!(rest.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_'), "{id}");
+        }
+    }
+
+    #[test]
+    fn a_whole_replys_choices_name_their_calls_on_from_one_another() {
+        let call = |event_id| (event_id, "f".to_string(), "{}".to_string());
+        let c = Collected {
+            content: String::new(),
+            reasoning: String::new(),
+            tool_calls: vec![call(7), call(9)],
+            unparsed_tool: String::new(),
+            broken_calls: Vec::new(),
+        };
+        let reply = new_chat_id().unwrap();
+        let ids = |calls_before| -> Vec<String> {
+            message(&c, &ToolChoice::Auto, &reply, calls_before).tools.into_iter().filter_map(|t| t.id).collect()
+        };
+        assert_eq!(ids(0), [tool_call_id(&reply, 0), tool_call_id(&reply, 1)]);
+        assert_eq!(ids(2), [tool_call_id(&reply, 2), tool_call_id(&reply, 3)]);
+    }
 }
 
 #[cfg(test)]
@@ -2476,10 +2533,7 @@ pub(crate) async fn completions(
     let max_tokens = policy
         .limits
         .resolve(req.max_tokens, || daemon.tokenize(&req.prompt).len() as u32);
-    let id = format!(
-        "cmpl-superfluid-{}",
-        next_id().rsplit('-').next().unwrap_or("0")
-    );
+    let id = format!("cmpl-superfluid-{}", next_reply_no());
     let created = unix_now();
     let model_defaults = {
         let d = daemon.clone();
@@ -2808,11 +2862,11 @@ pub(crate) async fn chat(
 ) -> Result<Generation, RunError> {
     let qos = policy.qos;
     let explicit_max = req.max_completion_tokens.or(req.max_tokens);
-    let id = next_id();
+    let id = new_chat_id()?;
     let created = unix_now();
 
     if req.stream {
-        let body = chat_stream(daemon, model_name.clone(), req, policy, explicit_max, hold).await?;
+        let body = chat_stream(daemon, model_name.clone(), req, policy, explicit_max, hold, id.clone()).await?;
         return Ok(Generation {
             kind: Kind::Chat,
             id,
@@ -2827,6 +2881,7 @@ pub(crate) async fn chat(
     let route = req.route();
     let stops = req.stop.list();
     let model_log = model_name.clone();
+    let reply_id = id.clone();
     let out = blocking(qos, hold, move || {
         let mut hooks = hooks;
         let t0 = std::time::Instant::now();
@@ -2864,7 +2919,7 @@ pub(crate) async fn chat(
             sampling: op,
             qos,
         } = policy;
-        let mut choices = Vec::with_capacity(n as usize);
+        let mut choices: Vec<Choice> = Vec::with_capacity(n as usize);
         let mut completion_tokens = 0u64;
         let mut prompt_tokens = 0u64;
         let mut warm = 0u64;
@@ -2943,9 +2998,11 @@ pub(crate) async fn chat(
                     !c.tool_calls.is_empty() && choice != ToolChoice::None,
                 )
             };
+            // The choices' calls are counted on from one another, so no two share an id.
+            let calls_before: usize = choices.iter().map(|c| c.message.tools.len()).sum();
             choices.push(Choice {
                 index: i,
-                message: message(&c, &choice),
+                message: message(&c, &choice, &reply_id, calls_before),
                 finish: Some(finish),
                 logprobs: want_logprobs.then(|| decode_logprobs(&daemon, &out.logprobs, 0)),
                 ..Choice::default()
@@ -2995,6 +3052,7 @@ async fn chat_stream(
     policy: RequestPolicy,
     explicit_max: Option<u32>,
     hold: Option<crate::keypolicy::ClientKey>,
+    reply_id: String,
 ) -> Result<Body, RunError> {
     let RequestPolicy {
         limits,
@@ -3046,7 +3104,6 @@ async fn chat_stream(
                     daemon.tool_fragment_mode()
                 })
                 .with_schemas(tool_schemas.clone());
-            let gen_no = next_call_gen();
             let handles = RequestHandles::new(
                 &daemon,
                 grammar_handle_for(&daemon, &req, &choice)?,
@@ -3101,19 +3158,12 @@ async fn chat_stream(
                 settled_ahead: 0,
             }));
             // Tool-call text reaches the fragmenter from the lane's partial emits while deltas
-            // are on, and from each commit otherwise. A call opened by a commit is named after
-            // the committing event; one opened before any commit is numbered within this
-            // generation.
-            let tool_text = |s: &mut StreamText,
-                             text: &str,
-                             event_id: Option<u64>|
-             -> Result<(), DaemonError> {
+            // are on, and from each commit otherwise. Either way a call is named by its index
+            // in the reply, which is known as it opens.
+            let tool_text = |s: &mut StreamText, text: &str| -> Result<(), DaemonError> {
                 for d in s.frag.feed(text) {
                     if d.opening {
-                        s.open_call_id = match event_id {
-                            Some(id) => format!("call_{id}"),
-                            None => format!("call_{gen_no}_{}", s.tool_index),
-                        };
+                        s.open_call_id = tool_call_id(&reply_id, s.tool_index);
                     }
                     send(Frame::chat(Message::tool(&d, s.tool_index, &s.open_call_id), None))?;
                 }
@@ -3153,7 +3203,7 @@ async fn chat_stream(
                 } else {
                     // Never streamed (a wire that is not fragmented, or text that did not open as
                     // a call): sent whole now, as its commit would have.
-                    let id = format!("call_{gen_no}_{}", s.tool_index);
+                    let id = tool_call_id(&reply_id, s.tool_index);
                     match parsed {
                         Some((name, arguments)) if choice != ToolChoice::None => {
                             send(Frame::chat(Message::complete_tool(s.tool_index, id, name, arguments), None))?;
@@ -3239,7 +3289,7 @@ async fn chat_stream(
                 }
                 s.decode.stamp(produced as u64);
                 let r = if ch == channel::TOOL_CALL {
-                    tool_text(&mut s, text, None)
+                    tool_text(&mut s, text)
                         .and_then(|()| if closes { close_call(&mut s) } else { Ok(()) })
                 } else if ch == channel::REASONING {
                     let mut ck = Frame::chat(Message::reasoning(text), None);
@@ -3286,7 +3336,7 @@ async fn chat_stream(
                         };
                         if *ch == channel::TOOL_CALL {
                             if !delta_mode {
-                                tool_text(&mut s, text, Some(ev.event_id))?;
+                                tool_text(&mut s, text)?;
                             }
                             return Ok(());
                         }
@@ -3320,7 +3370,7 @@ async fn chat_stream(
                             if let Some((name, arguments)) = daemon.named_tool_call(raw) {
                                 let delta = Message::complete_tool(
                                     s.tool_index,
-                                    format!("call_{}", ev.event_id),
+                                    tool_call_id(&reply_id, s.tool_index),
                                     name,
                                     arguments,
                                 );
@@ -3371,7 +3421,7 @@ async fn chat_stream(
                         }
                         let delta = Message::complete_tool(
                             s.tool_index,
-                            format!("call_{}", ev.event_id),
+                            tool_call_id(&reply_id, s.tool_index),
                             name.clone(),
                             arguments.clone(),
                         );
@@ -3423,11 +3473,11 @@ async fn chat_stream(
                 c.content = content_acc.clone();
                 promote_forced_tool_call(&daemon, &mut c, session, tool_schemas.as_deref());
                 if tool_index > 0 {
-                } else if let Some((id, name, args)) = c.tool_calls.first() {
+                } else if let Some((_, name, args)) = c.tool_calls.first() {
                     send(Frame::chat(
                         Message::complete_tool(
                             tool_index,
-                            format!("call_{id}"),
+                            tool_call_id(&reply_id, tool_index),
                             name.clone(),
                             args.clone(),
                         ),
@@ -3547,10 +3597,7 @@ pub(crate) async fn fim_completions(
         params,
         extras,
     };
-    let id = format!(
-        "cmpl-superfluid-{}",
-        next_id().rsplit('-').next().unwrap_or("0")
-    );
+    let id = format!("cmpl-superfluid-{}", next_reply_no());
     let created = unix_now();
     let served_by = daemon
         .fim_satellite_name()
@@ -3675,6 +3722,7 @@ pub(crate) fn chat_once(
     daemon: &Daemon,
     req: &ChatRequest,
     policy: RequestPolicy,
+    reply_id: &str,
 ) -> Result<Frame, DaemonError> {
     let RequestPolicy {
         limits,
@@ -3755,7 +3803,7 @@ pub(crate) fn chat_once(
     };
     Ok(Frame {
         choices: vec![Choice {
-            message: message(&c, &choice),
+            message: message(&c, &choice, reply_id, 0),
             finish: Some(finish),
             logprobs: want_logprobs.then(|| decode_logprobs(daemon, &out.logprobs, 0)),
             ..Choice::default()

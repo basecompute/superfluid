@@ -18,5 +18,18 @@ superfluid-worker = { workspace = true }
 serde_json = "1"
 sha2 = "0.10"
 
+# What a pull has landed (progress): a file's identity across a rename, and what a sparse file holds.
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Storage_FileSystem"] }
+
+# Its tests mark a file sparse, as basert marks the file it downloads into.
+[target.'cfg(windows)'.dev-dependencies]
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_IO"] }
+
+# Plays the HIP SDK's `hipInfo.exe` as well as the test, so it has its own `main`.
+[[test]]
+name = "hip_info_probes"
+harness = false
+
 [lints]
 workspace = true
