@@ -2098,6 +2098,49 @@ fn anthropic_messages_returns_a_tool_use_block() {
     assert_eq!(v["stop_reason"], "tool_use");
 }
 
+/// Each request's events are numbered from the same start, so the same call made on a later
+/// turn lands on the same event id. A client that tells tool calls apart by id (Claude Code)
+/// drops one whose id it has seen, and the model then repeats the call it cannot see it made.
+#[test]
+fn anthropic_tool_use_and_message_ids_do_not_repeat_across_requests() {
+    let addr = spawn_scripted_stack(tool_envelope(
+        r#"{"name":"get_weather","arguments":{"city":"Paris"}}"#,
+    ));
+    let (mut messages, mut tools) = (Vec::new(), Vec::new());
+    for stream in [false, true, false, true] {
+        let body = format!(
+            r#"{{"model":"mock-model","max_tokens":512,"stream":{stream},
+            "tools":[{{"name":"get_weather","description":"d","input_schema":{{"type":"object"}}}}],
+            "messages":[{{"role":"user","content":"weather in Paris?"}}]}}"#
+        );
+        let (status, _h, raw) = http(addr, "POST", "/v1/messages", &body);
+        assert_eq!(status, 200, "{raw}");
+        let (message, tool) = if stream {
+            let events: Vec<serde_json::Value> = raw
+                .lines()
+                .filter_map(|l| l.strip_prefix("data: "))
+                .filter_map(|d| serde_json::from_str(d).ok())
+                .collect();
+            let id = |of: &str| events.iter().find_map(|e| e[of]["id"].as_str().map(str::to_string));
+            (id("message"), id("content_block"))
+        } else {
+            let v: serde_json::Value = serde_json::from_str(&raw).unwrap();
+            let tool = v["content"].as_array().and_then(|blocks| {
+                blocks.iter().find(|b| b["type"] == "tool_use").and_then(|b| b["id"].as_str().map(str::to_string))
+            });
+            (v["id"].as_str().map(str::to_string), tool)
+        };
+        let message = message.unwrap_or_else(|| panic!("no message id (stream: {stream}): {raw}"));
+        let tool = tool.unwrap_or_else(|| panic!("no tool_use id (stream: {stream}): {raw}"));
+        assert!(message.starts_with("msg_"), "{message}");
+        assert!(tool.starts_with("toolu_"), "{tool}");
+        assert!(!messages.contains(&message), "message id {message} repeats one of {messages:?}");
+        assert!(!tools.contains(&tool), "tool_use id {tool} repeats one of {tools:?}");
+        messages.push(message);
+        tools.push(tool);
+    }
+}
+
 #[test]
 fn anthropic_a_tool_use_the_token_limit_cut_short_stops_max_tokens() {
     use superfluid_daemon::codec::{TextCodec, MOCK_TOOL_OPEN};
