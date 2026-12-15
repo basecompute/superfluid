@@ -2008,6 +2008,7 @@ dependencies = [
  "serde_json",
  "superfluid-adapter-kit",
  "superfluid-engine-ffi",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -2021,6 +2022,7 @@ dependencies = [
  "superfluid-proto",
  "superfluid-shm",
  "superfluid-worker",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
