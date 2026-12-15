@@ -3,27 +3,40 @@
 //! <id>` runs it, with the tool in a directory of PATH.
 //!
 //! With several variants of the id installed, the one served is the one basert takes for the pull. After a pull
-//! that is the variant basert planned. Offline the tool is kept to the catalog it has, and is started for its list
-//! and, for an id with no quant named and `default-q4` among its installs, for the plan of the bare id, which says
-//! what the catalog's default for the id is. A quant named with `--target` is chosen among the installs listed, and
-//! is the same variant offline and after a pull.
+//! that is the variant basert planned. Offline it is chosen among the installs basert lists: the quant `--target`
+//! names, or with none named the catalog's default for the id, which basert lists in a models directory of its own
+//! with a copy of its catalog. Offline nothing that could plan a pull is started, each list is kept to the catalog
+//! basert has, and what is served is a file that is there, whatever a cache cleaner takes away meanwhile.
 //!
-//! This binary plays both parts: the test, and the `basert` tool, which lists the installs the test names and writes
-//! down each way it is started.
+//! This binary plays both parts: the test, and the `basert` tool, which lists the installs the test names in the
+//! models directory the test gives it, and the catalog of whichever models directory it is given, and writes down
+//! each way it is started.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
 const TEST: &str = "a_model_id_is_found_through_the_basert_tool_on_path";
 const ID: &str = "basecompute/Qwen3-0.6B-BaseQuant";
-/// The installs the tool lists, as the test names them: `variant=path`, one to a line.
+/// The installs the tool lists, as the test names them: `variant=path`, one to a line. Each is listed while its file
+/// is there, and in the models directory the test gives the worker, `HOME`, alone.
 const INSTALLED: &str = "PULL_BY_ID_INSTALLED";
-/// The variant the tool's catalog gives a pull that names no quant.
+/// The models directory the test gives the worker.
+const HOME: &str = "PULL_BY_ID_HOME";
+/// The catalog the tool has in a models directory, as the test writes it there: the variants of the id it lists,
+/// in its order. Basert's own copy has another form; this tool reads only its own.
+const CATALOG: &str = ".catalog-cache.json";
+/// The variant the tool takes for a pull that names no quant.
 const DEFAULT: &str = "PULL_BY_ID_DEFAULT";
+/// A file the tool takes away right after it has listed what is installed: a cache cleaner between two looks.
+const VANISH: &str = "PULL_BY_ID_VANISH";
 /// The file the tool writes each of its command lines to.
 const STARTED: &str = "PULL_BY_ID_STARTED";
 /// What the tool writes after a command line it was given with `BASERT_CATALOG_OFFLINE` set.
 const CACHED: &str = " (the catalog it has)";
+/// What the tool writes after a command line it was given in another models directory than `HOME`, holding a copy
+/// of the catalog, and holding none.
+const OWN_WITH_CATALOG: &str = " (a models directory of its own, with the catalog)";
+const OWN: &str = " (a models directory of its own)";
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -38,25 +51,44 @@ fn main() {
     println!("test {TEST} ... ok");
 }
 
-/// The `basert` tool: `list --json` (and `--remote`, its catalog holding nothing more), `pull <id> .. --dry-run`
-/// and `pull <id> ..`. A pull takes the install of the quant `--target` names (`base-q8` is `default-q8`), and with
-/// none named the catalog's default; one it does not hold it would have to fetch, which this tool cannot.
+/// The `basert` tool: `list --json`, `list --remote --json` (the installs, then the catalog's rows not installed),
+/// `pull <id> .. --dry-run` and `pull <id> ..`. A pull takes the install of the quant `--target` names (`base-q8` is
+/// `default-q8`), and with none named the variant `DEFAULT` names; one it does not hold it would have to fetch, which
+/// this tool cannot.
 fn basert(args: &[String]) {
     use std::io::Write;
+    let dir = PathBuf::from(std::env::var_os("BASERT_MODELS_DIR").expect("a models directory"));
+    let home = dir == Path::new(&std::env::var_os(HOME).expect("the test's models directory"));
+    let catalog: Vec<String> = std::fs::read(dir.join(CATALOG)).ok().and_then(|json| serde_json::from_slice(&json).ok()).unwrap_or_default();
     let started = std::env::var_os(STARTED).expect("where the tool writes how it was started");
     let mut log = std::fs::OpenOptions::new().create(true).append(true).open(started).unwrap();
     let cached = if std::env::var_os("BASERT_CATALOG_OFFLINE").is_some() { CACHED } else { "" };
-    writeln!(log, "{}{cached}", args.join(" ")).unwrap();
+    let own = match (home, dir.join(CATALOG).is_file()) {
+        (true, _) => "",
+        (false, true) => OWN_WITH_CATALOG,
+        (false, false) => OWN,
+    };
+    writeln!(log, "{}{cached}{own}", args.join(" ")).unwrap();
     let installed = std::env::var(INSTALLED).expect("the installs the tool lists");
-    let installed: Vec<(&str, &str)> = installed.lines().filter_map(|line| line.split_once('=')).collect();
+    let installed: Vec<(&str, &str)> =
+        installed.lines().filter_map(|line| line.split_once('=')).filter(|(_, path)| home && Path::new(path).is_file()).collect();
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     match args.as_slice() {
         ["list", "--json"] | ["list", "--remote", "--json"] => {
-            let rows: Vec<serde_json::Value> = installed
+            let mut rows: Vec<serde_json::Value> = installed
                 .iter()
                 .map(|(variant, path)| serde_json::json!({"id": ID, "variant": variant, "size_bytes": 4, "installed": true, "source_kind": "local", "path": path}))
                 .collect();
+            if args[1] == "--remote" {
+                let not_installed = catalog.iter().filter(|variant| !installed.iter().any(|(v, _)| v == variant));
+                rows.extend(not_installed.map(|variant| serde_json::json!({"id": ID, "variant": variant, "size_bytes": 4, "installed": false, "source_kind": "catalog"})));
+            }
             println!("{}", serde_json::Value::Array(rows));
+            if args[1] == "--json" {
+                if let Some(vanish) = std::env::var_os(VANISH) {
+                    std::fs::remove_file(vanish).unwrap();
+                }
+            }
         }
         ["pull", ID, ..] => {
             let named = args.iter().position(|a| *a == "--target").and_then(|at| args.get(at + 1));
@@ -97,13 +129,27 @@ struct Tool<'a> {
     path: &'a Path,
     root: &'a Path,
     installed: &'a [(&'a str, &'a Path)],
-    /// The variant its catalog gives a pull that names no quant, if it has one for the id.
+    /// The variants of the id its catalog lists, None for no copy of a catalog in its models directory.
+    catalog: Option<&'a [&'a str]>,
+    /// The variant it takes for a pull that names no quant, if it has one for the id.
     default: Option<&'a str>,
+    /// The install it takes away right after listing what is installed.
+    vanish: Option<&'a Path>,
 }
 
 impl Tool<'_> {
     /// The worker's `pull <id> <args>`.
     fn pull(&self, args: &[&str]) -> Pulled {
+        let home = self.root.join("cache");
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(&home).unwrap();
+        if let Some(catalog) = self.catalog {
+            std::fs::write(home.join(CATALOG), serde_json::to_vec(catalog).unwrap()).unwrap();
+        }
+        for (_, file) in self.installed {
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, b"BASE").unwrap();
+        }
         let started = self.root.join("started.log");
         let _ = std::fs::remove_file(&started);
         let installed: Vec<String> = self.installed.iter().map(|(variant, file)| format!("{variant}={}", file.display())).collect();
@@ -112,20 +158,24 @@ impl Tool<'_> {
             Some(default) => worker.env(DEFAULT, default),
             None => worker.env_remove(DEFAULT),
         };
+        match self.vanish {
+            Some(vanish) => worker.env(VANISH, vanish),
+            None => worker.env_remove(VANISH),
+        };
         let out = worker
             .arg("pull")
             .arg(ID)
             .args(args)
             .env("PATH", self.path)
             .env(INSTALLED, installed.join("\n"))
+            .env(HOME, &home)
+            .env("BASERT_MODELS_DIR", &home)
             .env(STARTED, &started)
             .env_remove("BASERT_CLI")
             .env_remove("BASERT_CATALOG_OFFLINE")
             // No libbaseRT is loaded, so there is none to find the tool beside: PATH is what finds it.
             .env("BASERT_LIB", self.root.join("no-libbaseRT"))
             .env("SUPERFLUID_HOME", self.root.join("home"))
-            // A pull is watched in the tool's models directory: one of this test's own.
-            .env("BASERT_MODELS_DIR", self.root.join("cache"))
             .env_remove("HF_HUB_OFFLINE")
             .env_remove("TRANSFORMERS_OFFLINE")
             .env_remove("SUPERFLUID_LOG_FORMAT")
@@ -137,9 +187,6 @@ impl Tool<'_> {
 }
 
 fn a_model_id_is_found_through_the_basert_tool_on_path() {
-    fn tool<'a>(dirs: (&'a Path, &'a Path), installed: &'a [(&'a str, &'a Path)], default: Option<&'a str>) -> Tool<'a> {
-        Tool { path: dirs.0, root: dirs.1, installed, default }
-    }
     let root = std::env::temp_dir().join(format!("superfluid-basert-pull-by-id-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
     let (bin, empty) = (root.join("bin"), root.join("empty"));
@@ -150,38 +197,60 @@ fn a_model_id_is_found_through_the_basert_tool_on_path() {
     let models = root.join("models");
     let file = |name: &str| models.join(format!("{name}.base"));
     let (q4, q8, f16, bf16, cuda_q4, mxfp4, nvfp4) = (file("Q4"), file("Q8"), file("F16"), file("BF16"), file("cuda-q4mix"), file("MXFP4"), file("NVFP4"));
-    let here = (bin.as_path(), root.as_path());
-    // Offline the tool is started for its list, and where the test says so for the plan of the bare id: each time
-    // kept to the catalog it has.
+    let tool = |installed, catalog, default| Tool { path: &bin, root: &root, installed, catalog, default, vanish: None };
+    // basert's client is Metal's on macOS and CUDA's everywhere else: its own q4 of the id
+    let (own_q4, own_q4_file) = if cfg!(target_os = "macos") { ("default-q4", &q4) } else { ("cuda-q4mix", &cuda_q4) };
+    // Offline the tool is started for its list, and for a bare id among several installs for its catalog's rows in
+    // a models directory of its own: each time kept to the catalog it has, and never for a plan.
     let its_list = vec![format!("list --json{CACHED}")];
-    let and_its_default = vec![format!("list --json{CACHED}"), format!("pull {ID} --dry-run{CACHED}")];
+    let and_its_catalog = vec![format!("list --json{CACHED}"), format!("list --remote --json{CACHED}{OWN_WITH_CATALOG}")];
+    let and_no_catalog = vec![format!("list --json{CACHED}"), format!("list --remote --json{CACHED}{OWN}")];
 
     let one = [("default-q4", q4.as_path())];
-    let found = tool(here, &one, None).pull(&["--offline"]);
+    let found = tool(&one, None, None).pull(&["--offline"]);
     assert!(found.out.status.success(), "the tool is on PATH as {}: {}", exe.display(), String::from_utf8_lossy(&found.out.stderr));
     assert_eq!((found.path(), &found.started), (q4.clone(), &its_list));
 
     // With no tool there, the worker names the file it looked for.
-    let none = Tool { path: &empty, root: &root, installed: &one, default: None }.pull(&["--offline"]);
+    let none = Tool { path: &empty, ..tool(&one, None, None) }.pull(&["--offline"]);
     let why = String::from_utf8_lossy(&none.out.stderr);
     assert!(!none.out.status.success() && why.contains(&format!("no basert{} beside libbaseRT or on PATH", std::env::consts::EXE_SUFFIX)), "{why}");
 
-    // No quant named, and `default-q4` is one of several installed: which of them the id is by default is the
-    // catalog's to say, and basert says it of the catalog it has, asked for the bare id alone.
+    // No quant named, several installed: the catalog's default for the id, among the installs, this machine's own
+    // first. The same after a pull, where basert planned it.
     let both = [("cuda-q4mix", cuda_q4.as_path()), ("default-q4", q4.as_path())];
     let no_q4_release = [("default-bf16", bf16.as_path()), ("default-q4", q4.as_path())];
-    for (installed, default, file) in [(&both[..], "cuda-q4mix", &cuda_q4), (&both[..], "default-q4", &q4), (&no_q4_release[..], "default-bf16", &bf16)] {
+    let mixed = [("cuda-q4mix", cuda_q4.as_path()), ("default-bf16", bf16.as_path())];
+    let qwen: &[&str] = &["default-q4", "default-q8", "cuda-q4mix", "cuda-q8"];
+    let bf16_alone: &[&str] = &["default-bf16"];
+    for (installed, catalog, default, file) in
+        [(&both[..], qwen, own_q4, own_q4_file), (&no_q4_release[..], bf16_alone, "default-bf16", &bf16), (&mixed[..], bf16_alone, "default-bf16", &bf16)]
+    {
         for args in [&["--offline"][..], &["--offline", "--force"], &["--offline", "--revision", "v1"]] {
-            let offline = tool(here, installed, Some(default)).pull(args);
-            assert_eq!((&offline.path(), &offline.started), (file, &and_its_default), "{default} is the default, {args:?}");
+            let offline = tool(installed, Some(catalog), Some(default)).pull(args);
+            assert_eq!((&offline.path(), &offline.started), (file, &and_its_catalog), "{default} is the default, {args:?}");
         }
-        let online = tool(here, installed, Some(default)).pull(&[]);
+        let online = tool(installed, Some(catalog), Some(default)).pull(&[]);
         assert_eq!(&online.path(), file, "after a pull, {default} is the default");
     }
-    // basert has no answer (the id is none of its catalog's): among the installed, this machine's q4 (basert's
-    // client is CUDA's everywhere but on macOS).
-    let unsaid = tool(here, &both, None).pull(&["--offline"]);
-    assert_eq!((&unsaid.path(), &unsaid.started), (if cfg!(target_os = "macos") { &q4 } else { &cuda_q4 }, &and_its_default));
+    // A repository the catalog does not hold: q4 among the installed. With no q4 that this machine loads, not
+    // another backend's bundle while there is one it does.
+    let raw = [("default-f16", f16.as_path()), ("default-q4", q4.as_path())];
+    let unheld = tool(&raw, None, None).pull(&["--offline"]);
+    assert_eq!((unheld.path(), &unheld.started), (q4.clone(), &and_no_catalog));
+    let foreign_first = [("cuda-q4mix", cuda_q4.as_path()), ("default-f16", f16.as_path())];
+    let fallback = tool(&foreign_first, None, None).pull(&["--offline"]);
+    assert_eq!(&fallback.path(), if cfg!(target_os = "macos") { &f16 } else { &cuda_q4 });
+
+    // A cache cleaner takes the listed q4 away before the worker chooses: no plan is started, so nothing can reach the
+    // Hub, and what is served is a file that is there (the one left, which needs nothing more asked).
+    let raced = Tool { vanish: Some(&q4), ..tool(&raw, None, None) }.pull(&["--offline"]);
+    assert_eq!((raced.path(), &raced.started), (f16.clone(), &its_list));
+    assert!(!q4.exists() && f16.is_file());
+    let raced = Tool { vanish: Some(&q4), ..tool(&one, None, None) }.pull(&["--offline"]);
+    let why = String::from_utf8_lossy(&raced.out.stderr);
+    assert!(!raced.out.status.success() && why.contains("no installed model") && why.contains("offline: nothing was pulled"), "{why}");
+    assert_eq!(raced.started, its_list);
 
     // A quant named with `--target` is the install of that quant, whichever others are installed: the same one
     // offline, where it is chosen among the installed and basert is asked for its list alone, and after a pull,
@@ -201,14 +270,14 @@ fn a_model_id_is_found_through_the_basert_tool_on_path() {
         (&fp4[..], "base-q4", &q4),
     ] {
         let named: Vec<&str> = installed.iter().map(|(variant, _)| *variant).collect();
-        let offline = tool(here, installed, Some("default-bf16")).pull(&["--offline", "--target", target]);
+        let offline = tool(installed, Some(bf16_alone), Some("default-bf16")).pull(&["--offline", "--target", target]);
         assert_eq!((&offline.path(), &offline.started), (file, &its_list), "--target {target} offline, among {named:?}");
-        let online = tool(here, installed, Some("default-bf16")).pull(&["--target", target]);
+        let online = tool(installed, Some(bf16_alone), Some("default-bf16")).pull(&["--target", target]);
         assert_eq!(&online.path(), file, "--target {target} after a pull, among {named:?}");
         assert!(online.started.iter().any(|line| line.ends_with(&format!("--target {target} --dry-run"))), "a pull asks basert its plan: {:?}", online.started);
     }
     // No install of the quant named, offline: as a bare id was picked before, and still nothing but the list.
-    let offline = tool(here, &[("default-f16", &f16), ("default-q4", &q4)], None).pull(&["--offline", "--target", "base-q8"]);
+    let offline = tool(&raw, None, None).pull(&["--offline", "--target", "base-q8"]);
     assert_eq!((offline.path(), &offline.started), (q4.clone(), &its_list));
     let _ = std::fs::remove_dir_all(&root);
 }
