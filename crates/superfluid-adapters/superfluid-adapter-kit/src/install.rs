@@ -23,7 +23,8 @@ pub struct Host {
     /// baseRT's engine looks for the release it is linked against when the environment names no SDK.
     pub hip_sdks: Vec<HipSdk>,
     /// The AMD GPUs by LLVM target (`gfx1151`), as HIP numbers them: the first is device 0 ([`hip_view`]). When
-    /// `amd_order_unknown`, the driver's GPUs in node order instead.
+    /// `amd_order_unknown`, the driver's GPUs in node order instead (on Windows without a HIP SDK's hipInfo, the display
+    /// adapters in Windows' order, [`windows_pci_gpus`]).
     pub amd_gpus: Vec<String>,
     /// For each of `amd_gpus`, the index HIP_VISIBLE_DEVICES names it by (its place among the GPUs ROCR_VISIBLE_DEVICES
     /// leaves). Empty: each GPU's own place in `amd_gpus`.
@@ -96,6 +97,12 @@ impl Host {
             let program_files = PathBuf::from(std::env::var_os("ProgramFiles").unwrap_or_else(|| r"C:\Program Files".into()));
             let path: Vec<PathBuf> = std::env::var_os("PATH").map(|p| std::env::split_paths(&p).collect()).unwrap_or_default();
             host = windows_host(host, &system32, &program_files, named_hip_sdk(|var| std::env::var_os(var)), &path);
+            // No HIP SDK's hipInfo named a GPU (baseRT's bundle carries the libraries, so most machines have no SDK):
+            // the display adapters say which GPUs these are, though not in HIP's order when there is more than one.
+            if host.amd_gpus.is_empty() {
+                host.amd_gpus = windows_pci_gpus(&windows_display_adapters(Duration::from_secs(10)));
+                host.amd_order_unknown = host.amd_gpus.len() > 1;
+            }
         }
         if host.os == "linux" {
             host.nvidia_driver = std::fs::read_to_string("/proc/driver/nvidia/version").ok().and_then(|t| nvidia_driver_version(&t));
@@ -428,6 +435,65 @@ fn run_hip_info(hip_info: &Path, within: Duration) -> String {
         }
     }
     reader.join().unwrap_or_default()
+}
+
+/// AMD's GPUs by their PCI device: the ones baseRT has kernels for by LLVM target, any other as `pci 1002:<device>`.
+const AMD_PCI_GPUS: [(&str, &str); 2] = [("1586", "gfx1151"), ("150e", "gfx1150")];
+
+/// The AMD GPUs among Windows' display adapters, given their PnP device ids (`PCI\VEN_1002&DEV_1586&SUBSYS_…`), in
+/// the order given: Strix Halo (device 1586) is `gfx1151`, Strix Point (150E) `gfx1150`, another AMD GPU
+/// `pci 1002:<device>`; adapters of other vendors are left out.
+pub fn windows_pci_gpus(pnp_ids: &[String]) -> Vec<String> {
+    pnp_ids
+        .iter()
+        .filter_map(|id| {
+            let id = id.trim().to_ascii_lowercase();
+            let rest = id.strip_prefix("pci\\")?;
+            let field = |key: &str| rest.split('&').find_map(|f| f.strip_prefix(key)).map(|v| v.chars().take(4).collect::<String>());
+            (field("ven_")? == "1002").then_some(())?;
+            let device = field("dev_")?;
+            Some(match AMD_PCI_GPUS.iter().find(|(d, _)| *d == device) {
+                Some((_, gfx)) => gfx.to_string(),
+                None => format!("pci 1002:{device}"),
+            })
+        })
+        .collect()
+}
+
+/// The PnP device ids of Windows' display adapters (`Win32_VideoController`), asked of Windows PowerShell, given
+/// `within` to answer. Empty when it does not.
+fn windows_display_adapters(within: Duration) -> Vec<String> {
+    let script = "Get-CimInstance Win32_VideoController | ForEach-Object { $_.PNPDeviceID }";
+    let Ok(mut child) = Command::new("powershell.exe")
+        .args(["-NoProfile", "-NonInteractive", "-Command", script])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+    else {
+        return Vec::new();
+    };
+    let mut stdout = child.stdout.take();
+    let reader = std::thread::spawn(move || {
+        let mut text = String::new();
+        if let Some(out) = stdout.as_mut() {
+            let _ = std::io::Read::read_to_string(out, &mut text);
+        }
+        text
+    });
+    let started = std::time::Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) if started.elapsed() < within => std::thread::sleep(Duration::from_millis(20)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break;
+            }
+        }
+    }
+    reader.join().unwrap_or_default().lines().map(str::trim).filter(|l| !l.is_empty()).map(str::to_string).collect()
 }
 
 /// The `gcnArchName` of each device hipInfo printed, without feature suffixes (`gfx1151:xnack-` is `gfx1151`).
@@ -1699,6 +1765,23 @@ mod tests {
                     gcnArchName:                      gfx1100:sramecc-:xnack-\n";
         assert_eq!(hip_info_gpus(text), ["gfx1151", "gfx1100"]);
         assert!(hip_info_gpus("no devices\n").is_empty());
+    }
+
+    #[test]
+    fn windows_display_adapters_name_the_strix_gpus_by_target() {
+        let ids = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        // As Win32_VideoController gives them: Strix Halo, Strix Point, another AMD GPU, another vendor's, a virtual one.
+        let listed = ids(&[
+            r"PCI\VEN_1002&DEV_1586&SUBSYS_00011F66&REV_C1\4&2F0C1A&0&0041",
+            r"pci\ven_1002&dev_150e&subsys_8a3c103c&rev_c1\4&1",
+            r"PCI\VEN_1002&DEV_73BF&SUBSYS_0E3A1002&REV_C1\6&1",
+            r"PCI\VEN_10DE&DEV_2684&SUBSYS_16F110DE&REV_A1\4&1",
+            r"ROOT\BASICDISPLAY\0000",
+            "",
+        ]);
+        assert_eq!(windows_pci_gpus(&listed), ["gfx1151", "gfx1150", "pci 1002:73bf"]);
+        assert!(windows_pci_gpus(&ids(&[r"PCI\VEN_8086&DEV_7D55&SUBSYS_0\3&1"])).is_empty(), "no AMD adapter");
+        assert!(windows_pci_gpus(&[]).is_empty());
     }
 
     #[test]
