@@ -303,13 +303,19 @@ fn plan(tool: &std::path::Path, args: &[String], id: &str, offline: bool) -> Opt
 
 /// What a pull of `id` fetches, in bytes, for its progress bar: a catalog model's `.base` as
 /// `basert list --remote --json` (`remote`) sizes it, or a raw Hub repository's weights as the
-/// Hub lists them. The catalog row sized is the variant basert plans to take (`planned`), where
-/// it named one. Best effort: a listing that fails leaves the bar without a total.
+/// Hub lists them. Where basert planned a variant for a bare id (`planned`), that variant's row
+/// sizes the pull and no other does: the list holds the installs too, and the size of another
+/// variant that is installed is not this pull's. Best effort: with no row for it, or a listing
+/// that fails, the bar has no total.
 fn expected_bytes(remote: Option<&str>, planned: Option<&str>, id: &str, variant: Option<&str>, file: Option<&str>, revision: Option<&str>) -> Option<u64> {
     if let Some(remote) = remote {
         let by_plan = planned.and_then(|planned| catalog_size(remote, id, Some(planned), None));
-        if let Some(bytes) = by_plan.or_else(|| catalog_size(remote, id, variant, file)) {
-            return Some(bytes);
+        // what the pull itself names (a variant, a size, a file) is no guess; a bare id's `default-q4` or sole row is
+        let named = variant.is_some() || file.is_some() || planned.is_none();
+        match by_plan.or_else(|| named.then(|| catalog_size(remote, id, variant, file)).flatten()) {
+            Some(bytes) => return Some(bytes),
+            None if planned.is_some() => return None,
+            None => {}
         }
     }
     let listing = superfluid_adapter_kit::install::hf_repo_listing(id, revision).ok()?;
@@ -971,10 +977,31 @@ mod pull_tests {
         ]"#;
         assert_eq!(catalog_size(remote, "org/a", None, None), Some(400));
         assert_eq!(expected_bytes(Some(remote), planned_variant(fetch, "org/a").as_deref(), "org/a", None, None, None), Some(500));
-        // a plan that names no variant of the catalog's leaves the size as it was read before
-        assert_eq!(expected_bytes(Some(remote), Some("file-a-medium-6583221f"), "org/a", None, None, None), Some(400));
+        // no plan: the size as it was read before
         assert_eq!(expected_bytes(Some(remote), None, "org/a", None, None, None), Some(400));
         assert!(catalog_holds(remote, "org/a") && !catalog_holds(remote, "org/raw") && !catalog_holds("not json", "org/a"));
+    }
+
+    #[test]
+    fn a_planned_variant_with_no_row_leaves_the_bar_without_a_total() {
+        // The list holds the installs too. A repository the catalog does not hold, its q4 installed: a pull with
+        // `--target base-q8` fetches its q8, which has no row, and the installed q4's size is not that pull's.
+        let local_q4 = r#"[{"id": "org/raw", "variant": "default-q4", "size_bytes": 8388608, "installed": true, "source_kind": "local", "path": "/m/q4.base"}]"#;
+        assert!(catalog_holds(local_q4, "org/raw"));
+        assert_eq!(catalog_size(local_q4, "org/raw", None, None), Some(8388608), "the sole row, which a bare id with no plan is sized by");
+        assert_eq!(expected_bytes(Some(local_q4), Some("default-q8"), "org/raw", None, None, None), None);
+        assert_eq!(expected_bytes(Some(local_q4), Some("default-q4"), "org/raw", None, None, None), Some(8388608), "the variant planned, when it has a row");
+        // nor is the catalog's default-q4, beside a variant planned that has no row
+        let remote = r#"[
+            {"id": "org/a", "variant": "default-q4", "size_bytes": 400, "installed": false},
+            {"id": "org/a", "variant": "cuda-q4mix", "size_bytes": 500, "installed": false},
+            {"id": "org/a", "variant": "file-a-small-1", "size_bytes": 10, "installed": false, "file": "a-Small.base"}
+        ]"#;
+        assert_eq!(expected_bytes(Some(remote), Some("file-a-medium-6583221f"), "org/a", None, None, None), None);
+        // what the pull itself names is no guess: a variant, or a size, is sized by its own row though the plan's
+        // name for it has none
+        assert_eq!(expected_bytes(Some(remote), Some("default-q8"), "org/a", Some("cuda-q4mix"), None, None), Some(500));
+        assert_eq!(expected_bytes(Some(remote), Some("file-a-small-9"), "org/a", Some("small"), None, None), Some(10));
     }
 
     #[test]
