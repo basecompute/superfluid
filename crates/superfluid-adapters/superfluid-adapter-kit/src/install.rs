@@ -99,7 +99,8 @@ impl Host {
             host = windows_host(host, &system32, &program_files, named_hip_sdk(|var| std::env::var_os(var)), &path);
             // No HIP SDK's hipInfo named a GPU (baseRT's bundle carries the libraries, so most machines have no SDK):
             // the display adapters say which GPUs these are, though not in HIP's order when there is more than one.
-            if host.amd_gpus.is_empty() {
+            // Asking takes Windows PowerShell's start (about a second), which an NVIDIA machine is spared.
+            if host.amd_gpus.is_empty() && host.nvidia_driver.is_none() {
                 host.amd_gpus = windows_pci_gpus(&windows_display_adapters(Duration::from_secs(10)));
                 host.amd_order_unknown = host.amd_gpus.len() > 1;
             }
