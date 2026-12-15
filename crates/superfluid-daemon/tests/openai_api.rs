@@ -1543,6 +1543,76 @@ fn stream_finish(events: &[serde_json::Value]) -> String {
         .to_string()
 }
 
+/// One tool-calling chat request with `extra` fields: the reply's id, then the id of each tool
+/// call of each choice, read from a whole reply or from a stream's chunks.
+fn chat_reply_and_call_ids(addr: std::net::SocketAddr, extra: &str) -> (String, Vec<String>) {
+    let body = format!(
+        r#"{{"model":"mock-model","max_tokens":512,"temperature":0,
+            "tools":[{{"type":"function","function":{{"name":"get_weather","parameters":{{}}}}}}],
+            "messages":[{{"role":"user","content":"weather in Paris?"}}]{extra}}}"#
+    );
+    let (status, _h, raw) = http(addr, "POST", "/v1/chat/completions", &body);
+    assert_eq!(status, 200, "{raw}");
+    let ids = |calls: &serde_json::Value| -> Vec<String> {
+        calls.as_array().into_iter().flatten().filter_map(|c| c["id"].as_str().map(str::to_string)).collect()
+    };
+    let (reply, calls) = if extra.contains(r#""stream":true"#) {
+        let (events, entries) = stream_events(&raw);
+        for e in &events {
+            assert_eq!(e["id"], events[0]["id"], "one id for every chunk of a stream: {raw}");
+        }
+        (events[0]["id"].clone(), ids(&serde_json::Value::Array(entries)))
+    } else {
+        let v: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        let calls = v["choices"].as_array().expect("choices").iter().flat_map(|c| ids(&c["message"]["tool_calls"])).collect();
+        (v["id"].clone(), calls)
+    };
+    let reply = reply.as_str().unwrap_or_else(|| panic!("no reply id ({extra}): {raw}")).to_string();
+    assert!(!calls.is_empty(), "no tool call ({extra}): {raw}");
+    (reply, calls)
+}
+
+/// Each request's events are numbered from the same start, so the same call made on a later
+/// turn of a conversation lands on the same event id. A client that tells tool calls apart by
+/// id drops or merges the later one when the id is no more than that number.
+#[test]
+fn chat_tool_call_and_completion_ids_do_not_repeat_across_requests() {
+    let addr = spawn_scripted_stack(tool_envelope(
+        r#"{"name":"get_weather","arguments":{"city":"Paris"}}"#,
+    ));
+    // A whole reply, a stream (its call opens before any of it is committed) and a stream with
+    // logprobs (its call opens as it is committed), each asked for twice.
+    let kinds = ["", r#","stream":true"#, r#","stream":true,"logprobs":true"#];
+    let (mut replies, mut calls) = (Vec::new(), Vec::new());
+    for extra in kinds.iter().chain(&kinds) {
+        let (reply, ids) = chat_reply_and_call_ids(addr, extra);
+        // A counter starts over with the server; 96 random bits do not.
+        let random = reply.strip_prefix("chatcmpl-").unwrap_or_else(|| panic!("no chatcmpl- prefix: {reply}"));
+        assert!(random.len() == 24 && random.bytes().all(|b| b.is_ascii_hexdigit()), "{reply}");
+        assert!(!replies.contains(&reply), "reply id {reply} repeats one of {replies:?}");
+        assert_eq!(ids.len(), 1, "one call ({extra}): {ids:?}");
+        for id in ids {
+            assert!(id.starts_with(&format!("call_{random}_")), "{id} does not carry its reply's {random} ({extra})");
+            assert!(!calls.contains(&id), "tool call id {id} repeats one of {calls:?} ({extra})");
+            calls.push(id);
+        }
+        replies.push(reply);
+    }
+}
+
+/// Each choice of a reply is generated in a session of its own, so the choices' events share
+/// their numbers too.
+#[test]
+fn chat_tool_call_ids_differ_between_the_choices_of_one_reply() {
+    let mut script = tool_envelope(r#"{"name":"get_weather","arguments":{"city":"Paris"}}"#);
+    script.extend(tool_envelope(r#"{"name":"get_weather","arguments":{"city":"Rome"}}"#));
+    let addr = spawn_scripted_stack(script);
+    let (_, ids) = chat_reply_and_call_ids(addr, r#","n":3"#);
+    assert_eq!(ids.len(), 6, "two calls in each of three choices: {ids:?}");
+    let distinct: std::collections::HashSet<&String> = ids.iter().collect();
+    assert_eq!(distinct.len(), ids.len(), "{ids:?}");
+}
+
 const WEATHER_STREAM: &str = r#"{"model":"mock-model","max_tokens":512,"temperature":0,"stream":true,
     "tools":[{"type":"function","function":{"name":"get_weather","parameters":{}}}],
     "messages":[{"role":"user","content":"weather?"}]}"#;
@@ -3018,6 +3088,59 @@ fn batches_end_to_end() {
     assert_eq!(r0["custom_id"], "a");
     assert_eq!(r0["response"]["status_code"], 200);
     assert_eq!(r0["response"]["body"]["object"], "chat.completion");
+}
+
+/// A batch's lines are chat completions like any other: each is a reply with an id of its own,
+/// and the same call made by two lines is two calls.
+#[test]
+fn a_batchs_chat_replies_and_tool_calls_have_ids_of_their_own() {
+    let addr = spawn_scripted_stack(tool_envelope(
+        r#"{"name":"get_weather","arguments":{"city":"Paris"}}"#,
+    ));
+    let line = |custom_id: &str| {
+        format!(
+            r#"{{"custom_id":"{custom_id}","method":"POST","url":"/v1/chat/completions","body":{{"model":"mock-model","max_tokens":512,"tools":[{{"type":"function","function":{{"name":"get_weather","parameters":{{}}}}}}],"messages":[{{"role":"user","content":"weather in Paris?"}}]}}}}"#
+        )
+    };
+    let content = format!("{}\n{}\n", line("a"), line("b"));
+    let boundary = "BND";
+    let up = format!("--{b}\r\nContent-Disposition: form-data; name=\"purpose\"\r\n\r\nbatch\r\n--{b}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"in.jsonl\"\r\n\r\n{c}\r\n--{b}--\r\n", b=boundary, c=content);
+    let (us, ur) = http_ct(addr, "POST", "/v1/files", &format!("multipart/form-data; boundary={boundary}"), up.as_bytes());
+    assert_eq!(us, 200, "{ur}");
+    let input_id = serde_json::from_str::<serde_json::Value>(&ur).unwrap()["id"].as_str().unwrap().to_string();
+    let (cs, cr) = http_ct(addr, "POST", "/v1/batches", "application/json",
+        format!(r#"{{"input_file_id":"{input_id}","endpoint":"/v1/chat/completions"}}"#).as_bytes());
+    assert_eq!(cs, 200, "{cr}");
+    let bid = serde_json::from_str::<serde_json::Value>(&cr).unwrap()["id"].as_str().unwrap().to_string();
+    let mut done = None;
+    for _ in 0..200 {
+        let (_, gr) = http_ct(addr, "GET", &format!("/v1/batches/{bid}"), "application/json", b"");
+        let gv: serde_json::Value = serde_json::from_str(&gr).unwrap();
+        if gv["status"] == "completed" { done = Some(gv); break; }
+        if gv["status"] == "failed" { panic!("batch failed: {gr}"); }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    let bv = done.expect("batch did not complete");
+    let out_id = bv["output_file_id"].as_str().expect("output file id");
+    let (os, orr) = http_ct(addr, "GET", &format!("/v1/files/{out_id}/content"), "application/json", b"");
+    assert_eq!(os, 200);
+    let bodies: Vec<serde_json::Value> = orr
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap()["response"]["body"].clone())
+        .collect();
+    assert_eq!(bodies.len(), 2, "output: {orr}");
+    let reply = |b: &serde_json::Value| b["id"].as_str().unwrap_or_else(|| panic!("no reply id: {orr}")).to_string();
+    let call = |b: &serde_json::Value| {
+        b["choices"][0]["message"]["tool_calls"][0]["id"].as_str().unwrap_or_else(|| panic!("no tool call id: {orr}")).to_string()
+    };
+    assert_ne!(reply(&bodies[0]), reply(&bodies[1]), "{orr}");
+    assert_ne!(call(&bodies[0]), call(&bodies[1]), "{orr}");
+    for b in &bodies {
+        let random = reply(b);
+        let random = random.strip_prefix("chatcmpl-").unwrap_or_else(|| panic!("no chatcmpl- prefix: {orr}"));
+        assert!(call(b).starts_with(&format!("call_{random}_")), "{orr}");
+    }
 }
 
 fn http_ct_auth(addr: std::net::SocketAddr, method: &str, path: &str, ct: &str, body: &[u8], key: &str) -> (u16, String) {

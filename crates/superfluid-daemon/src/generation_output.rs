@@ -253,9 +253,13 @@ pub(crate) fn usage(daemon: &Daemon, session: u64, completion: u32, warm: u64) -
     }
 }
 
+/// The message of one choice of the reply `reply_id`. Its tool calls are named on from
+/// `calls_before`, the number of calls in the choices before it.
 pub(crate) fn message(
     c: &crate::inference::Collected,
     choice: &crate::inference::ToolChoice,
+    reply_id: &str,
+    calls_before: usize,
 ) -> Message {
     let mut content = c.content.clone();
     content.push_str(&c.unparsed_tool);
@@ -281,9 +285,9 @@ pub(crate) fn message(
             calls
                 .into_iter()
                 .enumerate()
-                .map(|(index, (id, name, args))| ToolDelta {
+                .map(|(index, (_, name, args))| ToolDelta {
                     index,
-                    id: Some(format!("call_{id}")),
+                    id: Some(crate::inference::tool_call_id(reply_id, calls_before + index)),
                     name: Some(name.clone()),
                     arguments: args.clone(),
                 })
