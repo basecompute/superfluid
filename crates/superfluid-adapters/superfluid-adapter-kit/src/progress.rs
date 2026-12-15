@@ -176,8 +176,8 @@ type FileId = (u64, u64);
 impl Seen {
     /// Notes what is under `roots` and `follow` now, as not the pull's.
     pub fn begin(roots: &[PathBuf], follow: &[PathBuf]) -> Seen {
-        let mut before = files_under(roots);
-        for (id, bytes) in files_under(follow) {
+        let mut before = files_under(roots, &mut read);
+        for (id, bytes) in files_under(follow, &mut read) {
             let held = before.entry(id).or_default();
             *held = (*held).max(bytes);
         }
@@ -187,12 +187,17 @@ impl Seen {
     /// Reads what is under `roots` now, and under `follow` what came from there, and says
     /// what has landed since the watch began.
     pub fn look(&mut self, roots: &[PathBuf], follow: &[PathBuf]) -> Landed {
-        for (id, bytes) in files_under(roots) {
+        self.look_with(roots, follow, &mut read)
+    }
+
+    /// [`Seen::look`], each file read by `read`.
+    fn look_with(&mut self, roots: &[PathBuf], follow: &[PathBuf], read: &mut Read) -> Landed {
+        for (id, bytes) in files_under(roots, read) {
             let most = self.most.entry(id).or_default();
             *most = (*most).max(bytes);
         }
         if !follow.is_empty() {
-            for (id, bytes) in files_under(follow) {
+            for (id, bytes) in files_under(follow, read) {
                 if let Some(most) = self.most.get_mut(&id) {
                     *most = (*most).max(bytes);
                 }
@@ -210,16 +215,19 @@ impl Seen {
     }
 }
 
+/// What reads a file a walk has listed: [`read`], or in a test what stands in for it.
+type Read<'a> = dyn FnMut(&Path, &std::fs::Metadata) -> Option<(FileId, u64)> + 'a;
+
 /// The regular files under `roots`, by identity, with the bytes each holds.
-fn files_under(roots: &[PathBuf]) -> HashMap<FileId, u64> {
+fn files_under(roots: &[PathBuf], read: &mut Read) -> HashMap<FileId, u64> {
     let mut files = HashMap::new();
     for root in roots {
-        walk(root, &mut files);
+        walk(root, &mut files, read);
     }
     files
 }
 
-fn walk(dir: &Path, files: &mut HashMap<FileId, u64>) {
+fn walk(dir: &Path, files: &mut HashMap<FileId, u64>, read: &mut Read) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
@@ -229,7 +237,7 @@ fn walk(dir: &Path, files: &mut HashMap<FileId, u64>) {
             continue;
         };
         if meta.is_dir() {
-            walk(&path, files);
+            walk(&path, files, read);
             continue;
         }
         // a link stands for the file it points to, under the same identity: a cache links a
@@ -243,47 +251,52 @@ fn walk(dir: &Path, files: &mut HashMap<FileId, u64>) {
             meta
         };
         if meta.is_file() {
-            let (id, held) = read(&path, &meta);
-            let bytes = files.entry(id).or_default();
-            *bytes = (*bytes).max(held);
+            // a file that could not be read is left out of this look: what was last seen of it stands
+            if let Some((id, held)) = read(&path, &meta) {
+                let bytes = files.entry(id).or_default();
+                *bytes = (*bytes).max(held);
+            }
         }
     }
 }
 
 /// What a look reads of the file at `path`: what tells it from another across a rename, and
 /// the bytes it holds. Those are what is allocated to it, not its length, as a downloader that
-/// sizes its file first (basert's `set_len` before the chunks) has fetched none of it yet.
+/// sizes its file first (basert's `set_len` before the chunks) has fetched none of it yet. None
+/// when the file cannot be told from another.
 ///
-/// On Unix: its device and inode, and its blocks.
+/// On Unix: its device and inode, and its blocks, all of the listing's own metadata.
 #[cfg(unix)]
-fn read(_path: &Path, meta: &std::fs::Metadata) -> (FileId, u64) {
+fn read(_path: &Path, meta: &std::fs::Metadata) -> Option<(FileId, u64)> {
     use std::os::unix::fs::MetadataExt;
-    ((meta.dev(), meta.ino()), (meta.blocks() * 512).min(meta.len()))
+    Some(((meta.dev(), meta.ino()), (meta.blocks() * 512).min(meta.len())))
 }
 
 /// On Windows: its volume's serial number and its index there, and what is allocated to it
 /// when it is sparse. NTFS allocates a file's whole length when it is sized unless the file is
 /// marked sparse, so only a sparse one's allocation says what was written to it (basert marks
 /// the file it downloads into); any other file holds its length, which is right for a tool
-/// that appends as it fetches. A file that cannot be opened is known by its path and holds its
-/// length.
+/// that appends as it fetches.
+///
+/// These are read through a handle, a moment after the file was listed, and a tool may have
+/// moved the file away in between (basert moves its download into the install tree as soon as
+/// it is whole). The file is then not read at all: known by the path it has left, it would be
+/// a second file from then on, holding the length the listing gave, which for a sparse file is
+/// the whole download. It is read again where it has gone, at the next look or in a followed
+/// directory in this one.
 #[cfg(windows)]
-fn read(path: &Path, meta: &std::fs::Metadata) -> (FileId, u64) {
-    by_handle(path).unwrap_or_else(|| (by_path(path), meta.len()))
+fn read(path: &Path, _meta: &std::fs::Metadata) -> Option<(FileId, u64)> {
+    by_handle(path)
 }
 
+/// Elsewhere a file is known by where it is, and is not followed through a rename; it holds its
+/// length.
 #[cfg(not(any(unix, windows)))]
-fn read(path: &Path, meta: &std::fs::Metadata) -> (FileId, u64) {
-    (by_path(path), meta.len())
-}
-
-/// A file known by where it is: not followed through a rename.
-#[cfg(not(unix))]
-fn by_path(path: &Path) -> FileId {
+fn read(path: &Path, meta: &std::fs::Metadata) -> Option<(FileId, u64)> {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
     std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf()).hash(&mut h);
-    (0, h.finish())
+    Some(((0, h.finish()), meta.len()))
 }
 
 /// The file `path` names (through a link, the file linked to), read through a handle that asks
@@ -725,6 +738,38 @@ mod tests {
         std::fs::OpenOptions::new().append(true).open(dir.join("staging/blob")).unwrap().write_all(&[0u8; 4096]).unwrap();
         std::fs::rename(dir.join("staging/blob"), dir.join("store/model.base")).unwrap();
         std::fs::write(dir.join("store/theirs"), vec![0u8; 8192]).unwrap();
+        assert_eq!(seen.look(&roots, &store), Landed { present: 12288, fetched: 12288 });
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_file_moved_away_between_its_listing_and_its_reading_is_not_a_second_file() {
+        let dir = std::env::temp_dir().join(format!("superfluid-progress-gap-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("staging")).unwrap();
+        std::fs::create_dir_all(dir.join("store")).unwrap();
+        let roots = vec![dir.join("staging")];
+        let store = vec![dir.join("store")];
+        let (partial, installed) = (dir.join("staging/blob.partial"), dir.join("store/model.base"));
+        let mut seen = Seen::begin(&roots, &store);
+        std::fs::write(&partial, vec![0u8; 8192]).unwrap();
+        assert_eq!(seen.look(&roots, &store), Landed { present: 8192, fetched: 8192 });
+        // the tool moves its download into the install tree after the walk has listed it and before the walk reads
+        // it: on Windows, where a file is read through a handle, there is then no file at that path to open
+        let mut moved = false;
+        let mut in_the_gap = |path: &Path, meta: &std::fs::Metadata| {
+            if path.ends_with("blob.partial") {
+                std::fs::rename(path, &installed).unwrap();
+                moved = true;
+            }
+            read(path, meta)
+        };
+        assert_eq!(seen.look_with(&roots, &store, &mut in_the_gap), Landed { present: 8192, fetched: 8192 }, "the one file, where it went");
+        assert!(moved);
+        assert_eq!(seen.look(&roots, &store), Landed { present: 8192, fetched: 8192 }, "and at every look after");
+        // a file no reading can tell from another is left out, and what was seen of it before stands
+        std::fs::write(dir.join("staging/next.partial"), vec![0u8; 4096]).unwrap();
+        assert_eq!(seen.look_with(&roots, &store, &mut |_, _| None), Landed { present: 8192, fetched: 8192 });
         assert_eq!(seen.look(&roots, &store), Landed { present: 12288, fetched: 12288 });
         let _ = std::fs::remove_dir_all(&dir);
     }
