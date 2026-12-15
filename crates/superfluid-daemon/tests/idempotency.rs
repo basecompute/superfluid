@@ -21,9 +21,14 @@ fn temp(tag: &str) -> std::path::PathBuf {
 
 /// A server whose engine takes `tick` a step, recording keyed answers under `keep`.
 fn server(keep: Option<std::path::PathBuf>, tick: std::time::Duration, cfg: openai::ServeConfig) -> String {
+    server_on(EngineConfig { vocab: 512, tick_delay: tick, ..EngineConfig::default() }, keep, cfg)
+}
+
+/// A server on a mock engine set up as `engine`, recording keyed answers under `keep`.
+fn server_on(engine: EngineConfig, keep: Option<std::path::PathBuf>, cfg: openai::ServeConfig) -> String {
     let dir = temp("store");
     let store = SessionStore::open(&dir.join("wal.log")).unwrap();
-    let host = EngineHost::spawn(move || (MockEngine::new(EngineConfig { vocab: 512, tick_delay: tick, ..EngineConfig::default() }), None)).unwrap();
+    let host = EngineHost::spawn(move || (MockEngine::new(engine), None)).unwrap();
     let daemon = Arc::new(Daemon::new(store, host, Box::new(MockChatCodec), 8));
     let registry = Arc::new(ModelRegistry::single("mock-model", daemon));
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -50,12 +55,16 @@ fn chat(stream: bool) -> Value {
 }
 
 fn post(addr: &str, body: &Value, key: Option<&str>, auth: Option<&str>) -> (u16, Option<String>, String) {
+    post_to(addr, "/v1/chat/completions", body, key, auth)
+}
+
+fn post_to(addr: &str, path: &str, body: &Value, key: Option<&str>, auth: Option<&str>) -> (u16, Option<String>, String) {
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .timeout_global(Some(std::time::Duration::from_secs(20)))
         .http_status_as_error(false)
         .build()
         .new_agent();
-    let mut req = agent.post(&format!("http://{addr}/v1/chat/completions")).header("content-type", "application/json");
+    let mut req = agent.post(&format!("http://{addr}{path}")).header("content-type", "application/json");
     if let Some(key) = key {
         req = req.header("Idempotency-Key", key);
     }
@@ -125,6 +134,94 @@ fn a_finished_answer_is_replayed_after_a_restart() {
     let (status, replayed, again) = post(&second, &chat(false), Some("across"), None);
     assert_eq!((status, replayed.as_deref()), (200, Some("true")), "{again}");
     assert_eq!(again, answer);
+}
+
+/// A server whose model answers every request with the same one tool call.
+fn calling(keep: Option<std::path::PathBuf>) -> String {
+    use superfluid_daemon::codec::{TextCodec, MOCK_TOOL_CLOSE, MOCK_TOOL_OPEN};
+    let mut script = vec![MOCK_TOOL_OPEN];
+    script.extend(superfluid_daemon::codec::MockCodec.encode(r#"{"name":"get_weather","arguments":{"city":"Paris"}}"#));
+    script.push(MOCK_TOOL_CLOSE);
+    server_on(EngineConfig { scripted: script, ..EngineConfig::default() }, keep, openai::ServeConfig::default())
+}
+
+/// Every `id` in an answer, whole or streamed, each once and in the order met: the reply's and its tool calls'.
+fn ids(answer: &str) -> Vec<String> {
+    fn walk(v: &Value, out: &mut Vec<String>) {
+        match v {
+            Value::Object(fields) => {
+                for (name, v) in fields {
+                    match v.as_str() {
+                        Some(id) if name == "id" => {
+                            if !out.iter().any(|seen| seen == id) {
+                                out.push(id.to_string());
+                            }
+                        }
+                        _ => walk(v, out),
+                    }
+                }
+            }
+            Value::Array(items) => items.iter().for_each(|v| walk(v, out)),
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    match serde_json::from_str::<Value>(answer) {
+        Ok(whole) => walk(&whole, &mut out),
+        Err(_) => answer
+            .lines()
+            .filter_map(|l| l.strip_prefix("data: "))
+            .filter_map(|d| serde_json::from_str::<Value>(d).ok())
+            .for_each(|event| walk(&event, &mut out)),
+    }
+    out
+}
+
+/// The ids of a reply and of its tool calls are random for each generation, and a retry is no generation: it is the
+/// first answer, ids and all, so a client that kept the id of a call it ran does not run it again on a retry.
+#[test]
+fn a_replayed_answer_keeps_its_ids_and_a_new_one_gets_its_own() {
+    let request = |path: &str, stream: bool| {
+        let tools = if path == "/v1/messages" {
+            serde_json::json!([{"name": "get_weather", "description": "d", "input_schema": {"type": "object"}}])
+        } else {
+            serde_json::json!([{"type": "function", "function": {"name": "get_weather", "parameters": {"type": "object"}}}])
+        };
+        serde_json::json!({"model": "mock-model", "max_tokens": 512, "stream": stream, "tools": tools,
+            "messages": [{"role": "user", "content": "weather in Paris?"}]})
+    };
+    let keep = temp("keep-ids");
+    let first = calling(Some(keep.clone()));
+    let mut seen: Vec<String> = Vec::new();
+    let mut answered = Vec::new();
+    for path in ["/v1/chat/completions", "/v1/messages"] {
+        for stream in [false, true] {
+            let (body, key) = (request(path, stream), format!("ids{path}-{stream}"));
+            let (status, replayed, answer) = post_to(&first, path, &body, Some(&key), None);
+            assert_eq!((status, replayed), (200, None), "{answer}");
+            let fresh = ids(&answer);
+            assert_eq!(fresh.len(), 2, "the reply's id and its one tool call's ({path}, stream: {stream}): {answer}");
+            assert!(fresh.iter().all(|id| !seen.contains(id)), "{fresh:?} repeats one of {seen:?}");
+            let (_, replayed, again) = post_to(&first, path, &body, Some(&key), None);
+            assert_eq!(replayed.as_deref(), Some("true"), "{again}");
+            assert_eq!(ids(&again), fresh, "a retry has the first answer's ids ({path}, stream: {stream})");
+            seen.extend(fresh.iter().cloned());
+            answered.push((path, body, key, fresh));
+        }
+    }
+    // Another run of the server, with what the first one kept.
+    let second = calling(Some(keep));
+    for (path, body, key, fresh) in &answered {
+        let (_, replayed, again) = post_to(&second, path, body, Some(key), None);
+        assert_eq!(replayed.as_deref(), Some("true"), "{again}");
+        assert_eq!(&ids(&again), fresh, "and after a restart ({path})");
+        let (_, replayed, anew) = post_to(&second, path, body, Some(&format!("{key}-anew")), None);
+        assert_eq!(replayed, None, "{anew}");
+        let own = ids(&anew);
+        assert_eq!(own.len(), 2, "{anew}");
+        assert!(own.iter().all(|id| !seen.contains(id)), "another key generates anew, yet {own:?} repeats one of {seen:?}");
+        seen.extend(own);
+    }
 }
 
 #[test]
