@@ -16,7 +16,7 @@ use crate::{Daemon, DaemonError};
 pub use crate::inference::{TokenLimits, SamplingOverrides, SamplingFallback, RequestQos};
 pub use crate::http_state::{HttpQosPolicy, QOS_HEADER, BATCH_INVARIANT_HEADER};
 use crate::inference::{
-    advertised_generation_defaults, advertised_penalties, repeat_before_load, next_id, unix_now,
+    advertised_generation_defaults, advertised_penalties, repeat_before_load, next_reply_no, unix_now,
     ChatRequest, CompletionRequest, RequestPolicy, DEFAULT_MAX_CONTEXT,
     Kind,
 };
@@ -768,8 +768,9 @@ async fn metrics(
 }
 
 pub(crate) fn chat_once(daemon: &Daemon, req: &ChatRequest, model_name: &str, policy: RequestPolicy) -> Result<serde_json::Value, DaemonError> {
-    let frame = crate::inference::chat_once(daemon, req, policy)?;
-    Ok(crate::openai_output::frame_json(Kind::Chat, &next_id(), model_name, unix_now(), frame, false))
+    let id = crate::inference::new_chat_id()?;
+    let frame = crate::inference::chat_once(daemon, req, policy, &id)?;
+    Ok(crate::openai_output::frame_json(Kind::Chat, &id, model_name, unix_now(), frame, false))
 }
 
 #[derive(Deserialize)]
@@ -1087,7 +1088,7 @@ async fn rerank(
         Ok(Ok(results)) => (
             StatusCode::OK,
             Json(serde_json::json!({
-                "id": format!("rerank-{}", next_id().rsplit('-').next().unwrap_or("0")),
+                "id": format!("rerank-{}", next_reply_no()),
                 "results": results,
                 "model": model_name,
                 "usage": {"prompt_tokens": 0, "total_tokens": 0},

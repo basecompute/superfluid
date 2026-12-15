@@ -91,7 +91,7 @@ curl http://127.0.0.1:8453/v1/chat/completions -H 'content-type: application/jso
 
 ```json
 {
-  "id": "chatcmpl-superfluid-17", "object": "chat.completion", "model": "Qwen3-4B",
+  "id": "chatcmpl-5f0c9a1e7b3d4862a9c0e1f4", "object": "chat.completion", "model": "Qwen3-4B",
   "choices": [{
     "index": 0,
     "message": {"role": "assistant", "content": "...", "reasoning_content": "...", "tool_calls": [...]},
@@ -104,6 +104,7 @@ curl http://127.0.0.1:8453/v1/chat/completions -H 'content-type: application/jso
 ```
 
 - `reasoning_content` appears when the model produced reasoning; `tool_calls` when calls were parsed.
+- The reply `id` is random, and each tool call's `id` carries it with the call's number in the reply (`call_5f0c9a1e7b3d4862a9c0e1f4_0`), so neither repeats in a later request or after a restart.
 - `finish_reason` is `stop`, `length` or `tool_calls`. A reply cut by the token cap is `length` even if it holds a tool call; do not run it.
 - `cached_tokens` is the prompt prefix served from the prefix cache (also in the `x-superfluid-warm` header).
 - `superfluid.spec` appears only when [speculative decoding](../features/speculative_decoding.md) ran.
