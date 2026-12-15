@@ -18,5 +18,10 @@ serde_json = "1"
 name = "superfluid-worker-basert"
 path = "src/bin/superfluid-worker-basert.rs"
 
+# Plays the `basert` tool as well as the test, so it has its own `main`.
+[[test]]
+name = "pull_by_id"
+harness = false
+
 [lints]
 workspace = true
