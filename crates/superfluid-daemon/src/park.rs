@@ -15,6 +15,7 @@ pub struct ParkedSpace {
     pub sealed: Vec<u8>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Parked {
     pub covered: u64,
     pub stream_digest: u64,
@@ -22,6 +23,34 @@ pub struct Parked {
     pub sealed: Vec<u8>,
     pub spaces: Vec<ParkedSpace>,
     pub multi_space: bool,
+}
+
+impl Parked {
+    /// A park of the token KV alone, as [`write`] stores it.
+    pub fn single(covered: u64, stream_digest: u64, encoding: u8, sealed: Vec<u8>) -> Parked {
+        Parked {
+            covered,
+            stream_digest,
+            encoding,
+            sealed: sealed.clone(),
+            spaces: vec![ParkedSpace { space_id: 1, kind: superfluid_abi::space_kind::PAGED_TOKEN_KV, encoding, sealed }],
+            multi_space: false,
+        }
+    }
+
+    /// A park of several state spaces, as [`write_v3`] stores it; its token KV, if it has one,
+    /// stands as the park's own encoding and payload.
+    pub fn spaces(covered: u64, stream_digest: u64, spaces: Vec<ParkedSpace>) -> Parked {
+        let kv = spaces.iter().find(|s| s.kind == superfluid_abi::space_kind::PAGED_TOKEN_KV).cloned();
+        Parked {
+            covered,
+            stream_digest,
+            encoding: kv.as_ref().map(|k| k.encoding).unwrap_or(0),
+            sealed: kv.map(|k| k.sealed).unwrap_or_default(),
+            spaces,
+            multi_space: true,
+        }
+    }
 }
 
 pub fn stream_digest(tokens: &[u32]) -> u64 {
@@ -102,19 +131,7 @@ pub fn read(dir: &Path, session: u64) -> Option<Parked> {
         if covered == 0 || sealed.is_empty() || encoding > u8::MAX as u64 {
             return None;
         }
-        return Some(Parked {
-            covered,
-            stream_digest,
-            encoding: encoding as u8,
-            sealed: sealed.clone(),
-            spaces: vec![ParkedSpace {
-                space_id: 1,
-                kind: superfluid_abi::space_kind::PAGED_TOKEN_KV,
-                encoding: encoding as u8,
-                sealed,
-            }],
-            multi_space: false,
-        });
+        return Some(Parked::single(covered, stream_digest, encoding as u8, sealed));
     }
     if &head[0..8] != MAGIC_V3 {
         return None;
@@ -152,18 +169,7 @@ pub fn read(dir: &Path, session: u64) -> Option<Parked> {
     if at != rest.len() {
         return None;
     }
-    let kv = spaces
-        .iter()
-        .find(|s| s.kind == superfluid_abi::space_kind::PAGED_TOKEN_KV)
-        .cloned();
-    Some(Parked {
-        covered,
-        stream_digest,
-        encoding: kv.as_ref().map(|k| k.encoding).unwrap_or(0),
-        sealed: kv.map(|k| k.sealed).unwrap_or_default(),
-        spaces,
-        multi_space: true,
-    })
+    Some(Parked::spaces(covered, stream_digest, spaces))
 }
 
 /// A cached prompt prefix kept across restarts, found by its tokens rather

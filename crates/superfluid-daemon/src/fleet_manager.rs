@@ -1337,14 +1337,27 @@ impl FleetManager {
         deadline: Option<std::time::Instant>,
     ) -> Result<bool, DaemonError> {
         let node = self.node(i);
-        let Some((slot, mut guard)) = node.checkout_free(deadline) else {
-            return Ok(false);
-        };
-        if let Some(h) = guard.as_mut() {
-            if h.drain_status().is_err() {
+        // A node that dialed in holds a link per lane, and the head cannot dial one again: a
+        // link found lost here empties its slot, and the node's other lanes are tried before
+        // the node is taken for gone (a lane whose link dropped dials again in a moment, and
+        // the lanes still up serve meanwhile). `checkout_free` passes an empty slot over while
+        // another holds a link, so each turn takes a lane not tried yet.
+        let joined = node.spec.addr.starts_with(JOINED);
+        let mut untried = node.conns.len();
+        let (slot, mut guard) = loop {
+            let Some((slot, mut guard)) = node.checkout_free(deadline) else {
+                return Ok(false);
+            };
+            let lost = guard.as_mut().and_then(|h| h.drain_status().err());
+            if let Some(e) = &lost {
                 *guard = None;
+                tracing::debug!(slot, error = %e, "fleet: a link to node {} was lost", self.identity(i));
             }
-        }
+            untried = untried.saturating_sub(1);
+            if !(lost.is_some() && joined && untried > 0) {
+                break (slot, guard);
+            }
+        };
         self.ensure_connected(i, &mut guard)?;
         self.flush_forgets(i, slot, guard.as_mut().expect("connected"));
         self.sync_meta(i, guard.as_ref().expect("connected"));

@@ -400,9 +400,25 @@ fn auto_ranked(
     }
     if is_mtp_head_kind(head) {
         ranked.push("mtp-head".to_string());
+        // Beside the bundle's own head, only a drafter made for this model: one the catalog pairs
+        // with it, or one named after it. `fits` compares shapes only, and a drafter trained for a
+        // sibling of the same shape (Qwen3.6-35B-A3B's DFlash2 beside Qwen4-35B-A3B) drafts poorly
+        // for it: as a fallback it takes rounds from the head and pulls the gate's measure down.
+        found.retain(|(_, p)| made_for(target, h, p, pairings));
     }
     ranked.extend(found.into_iter().map(|(kind, p)| format!("{kind}:{}", p.display())));
     ranked
+}
+
+/// Whether `drafter` was made for `target`: the catalog pairs it with the target, or its bundle
+/// names carry one of the target's (as `find_drafters` ranks a named drafter first).
+fn made_for(target: &Path, th: &serde_json::Value, drafter: &Path, pairings: &Pairings) -> bool {
+    if pairings.id_of(target).is_some_and(|t| pairings.rank(drafter, &t).is_some()) {
+        return true;
+    }
+    let Some(dh) = read_base_header(drafter) else { return false };
+    let target_names = bundle_names(target, th);
+    bundle_names(drafter, &dh).iter().any(|d| target_names.iter().any(|t| d.contains(t.as_str())))
 }
 
 /// The drafter `--speculate auto` pulls before it settles, as `<id>:<variant>`: the one the hub
@@ -616,18 +632,30 @@ fn fits(th: &serde_json::Value, dh: &serde_json::Value) -> bool {
     if num(dh, "hidden_size") != Some(hidden) || num(dh, "vocab_size") != Some(vocab) {
         return false;
     }
+    // Inkling 2 (`inkling2_loop`) runs layers `ink_loop_start..ink_loop_end` `ink_loop_passes` times. Its
+    // block drafters count layer visits, and tap any visit up to the final norm (id == visits), as the
+    // engine's loader checks them (inkling2_cache_layers, inkling2_tap_limit): Inkling-2-Mini's 24 layers
+    // are 48 visits, and its DFlash2 drafter says `num_target_layers` 48 and taps 5, 23, 41, 48.
     let layers = num(th, "num_hidden_layers");
+    let (depth, taps) = match (layers, num(th, "ink_loop_passes")) {
+        (Some(n), Some(passes)) if passes > 1 => {
+            let start = num(th, "ink_loop_start").unwrap_or(0);
+            let looped = num(th, "ink_loop_end").unwrap_or(0).saturating_sub(start);
+            let visits = n + (passes - 1) * looped;
+            (Some(visits), Some(visits + 1))
+        }
+        _ => (layers, layers),
+    };
     if let Some(n) = num(dh, "num_target_layers") {
-        if layers != Some(n) {
+        if depth != Some(n) {
             return false;
         }
     }
-    if let Some(layers) = layers {
-        for key in ["target_layer_ids", "aux_layer_ids"] {
-            let ids = dh.get("config").and_then(|c| c.get(key)).and_then(|v| v.as_array());
-            if ids.is_some_and(|ids| ids.iter().any(|i| i.as_u64().is_none_or(|i| i >= layers))) {
-                return false;
-            }
+    for (key, bound) in [("target_layer_ids", taps), ("aux_layer_ids", layers)] {
+        let Some(bound) = bound else { continue };
+        let ids = dh.get("config").and_then(|c| c.get(key)).and_then(|v| v.as_array());
+        if ids.is_some_and(|ids| ids.iter().any(|i| i.as_u64().is_none_or(|i| i >= bound))) {
+            return false;
         }
     }
     let backend = |h: &serde_json::Value| match h.get("target_backend").and_then(|v| v.as_str()).unwrap_or("metal") {
@@ -982,6 +1010,32 @@ mod tests {
         std::fs::remove_dir_all(&root).ok();
     }
 
+    #[test]
+    fn beside_its_own_head_auto_skips_a_drafter_made_for_another_model() {
+        let root = scratch("foreign");
+        let mut h = target("Qwen4-35B-A3B", "base_q4");
+        h["speculator"] = serde_json::json!({"config": {"kind": "mtp"}});
+        let t = bundle(&root, "m/Qwen4-35B-A3B-Q4.base", h.clone());
+        let dirs = auto_search_dirs(&t)[..3].to_vec();
+        // A ranked drafter is `kind:path`; its file name, on Windows too, where the path has no `/`.
+        let names = |ranked: Vec<String>| -> Vec<String> {
+            ranked.iter().map(|r| r.rsplit(['/', '\\']).next().unwrap_or(r).to_string()).collect()
+        };
+        // Same shape, another model's drafter: it fits, but auto keeps the head alone.
+        bundle(&root, "m/Qwen3.6-35B-A3B-DFlash2-Q4.base", drafter("dflash", "Qwen3.6-35B-A3B-DFlash2", "base_q4", 1));
+        assert_eq!(names(auto_ranked(&t, &h, &dirs, &Pairings::default(), true)), ["mtp-head"]);
+        // One named after the target still follows the head.
+        bundle(&root, "m/Qwen4-35B-A3B-DFlash2-Q4.base", drafter("dflash", "Qwen4-35B-A3B-DFlash2", "base_q4", 1));
+        assert_eq!(
+            names(auto_ranked(&t, &h, &dirs, &Pairings::default(), true)),
+            ["mtp-head", "Qwen4-35B-A3B-DFlash2-Q4.base"]
+        );
+        // A target without a head keeps taking any fitting drafter.
+        let bare = target("Qwen4-35B-A3B", "base_q4");
+        assert_eq!(names(auto_ranked(&t, &bare, &dirs, &Pairings::default(), true)).len(), 2);
+        std::fs::remove_dir_all(&root).ok();
+    }
+
     /// `auto` pulls the drafter the catalog marks for each target it resolves, not for the first
     /// one only: two marked targets served together (one given first, the other given after it or
     /// loaded later) each get their own drafter pulled once and ranked first, in either order.
@@ -1266,6 +1320,37 @@ mod tests {
         cuda["target_backend"] = serde_json::json!("cuda");
         bundle(&root, "drafters/e.base", cuda);
         assert_eq!(pick(&t, &dirs), None);
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// Inkling 2 Mini runs layers 6..18 three times: 24 layers, 48 layer visits. Its DFlash2 drafter
+    /// counts visits (`num_target_layers` 48) and taps up to the final-norm sentinel (48), as the
+    /// engine's loader checks them (inkling2_cache_layers / inkling2_tap_limit). Headers as published.
+    #[test]
+    fn an_inkling_drafter_counts_the_targets_layer_visits() {
+        let root = scratch("inkling");
+        let t = bundle(
+            &root,
+            "m/Inkling-2-Mini.base",
+            serde_json::json!({"arch": "inkling2_loop", "quant_scheme": "bf16", "target_backend": "metal",
+                "source": {"filename": "Inkling-2-Mini"},
+                "config": {"hidden_size": 2304, "vocab_size": 200058, "num_hidden_layers": 24,
+                    "ink_loop_start": 6, "ink_loop_end": 18, "ink_loop_passes": 3}}),
+        );
+        let dirs = auto_search_dirs(&t)[..3].to_vec();
+        let ink = |ntl: u64, ids: serde_json::Value| {
+            serde_json::json!({"arch": "dflash", "quant_scheme": "base_q4", "target_backend": "metal",
+                "source": {"filename": "Inkling-2-Mini-DFlash2-v200058"},
+                "config": {"hidden_size": 2304, "vocab_size": 200058, "num_hidden_layers": 5,
+                    "num_target_layers": ntl, "target_layer_ids": ids, "speculator_kind": "dflash"}})
+        };
+        // Counted in layers, not visits: not this target's drafter.
+        bundle(&root, "drafters/a.base", ink(24, serde_json::json!([5, 11, 17, 23])));
+        // Past the final-norm sentinel.
+        bundle(&root, "drafters/b.base", ink(48, serde_json::json!([5, 23, 41, 49])));
+        assert_eq!(pick(&t, &dirs), None);
+        bundle(&root, "drafters/Inkling-2-Mini-DFlash2-F16.base", ink(48, serde_json::json!([5, 23, 41, 48])));
+        assert_eq!(pick(&t, &dirs).as_deref(), Some("dflash:Inkling-2-Mini-DFlash2-F16.base"));
         std::fs::remove_dir_all(&root).ok();
     }
 

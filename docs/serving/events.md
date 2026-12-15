@@ -1,6 +1,6 @@
 # Start-up events
 
-A program that runs `superfluid serve` or `superfluid node join` (a desktop app, a supervisor, a test harness) can follow the start from stderr without reading prose. With `--log-format json`, every line Superfluid writes on stderr is one JSON object, and each step of a start (a runtime installed, a model pulled and loaded, the server ready, a node joined) is an event with a name and fields of its own. Without the flag, stderr is the prose it always was.
+A program that runs `superfluid serve` or `superfluid node join` (a desktop app, a supervisor, a test harness) can follow the start from stderr without reading prose. With `--log-format json`, every line Superfluid writes on stderr is one JSON object, and each step of a start (a runtime installed, a model pulled and loaded, the server ready, a node joined) is an event with a name and fields of its own. Without the flag, stderr is the prose it always was. One exception comes before the `start` event: an automatic update in a terminal (its lines and its download bar) and, without a terminal, the line saying a newer Superfluid is out are prose. Pass `--no-update` or `--offline`, or set `SUPERFLUID_NO_UPDATE=1`, for a stream that is JSON from its first line ([Updating Superfluid](updating.md#automatic-updates)).
 
 ```sh
 superfluid serve unsloth/Qwen3-0.6B-GGUF:Q4_K_M --http 127.0.0.1:0 --log-format json
@@ -70,6 +70,8 @@ A node with no `--model` follows its head's model: when the head serves another 
 | `node.refused` | `reason` | the head refused the node's token; an `error` (exit 2) follows |
 | `node.removed` | `head` | the head removed this node and refuses it until the head restarts; an `error` (exit 5) follows. Said once, however many lanes the head told |
 | `node.head.changed` | `model` (what the node serves next, or null), `id` (the id it pulls it by, or null), `from` (what it served) | a node with no `--model` heard its head serve another model first; it starts again to serve `model`. With `id` null the head serves `model` by path, or nothing, and the node, started again, waits for a model it can pull |
+| `node.drain.start` | `reason` (`SIGUSR1`, `Ctrl+Break` or `a drain request`), `timeout_secs` (its `--drain-timeout`) | the node was asked to drain ([Failure handling](distributed_serving.md#failure-handling)): it dials no more and takes no new work, and what it runs gets `timeout_secs` |
+| `node.drain.done` | `reason`, `links_cut` (the lanes whose link to the head was still open, a request running on it or a dial under way, when `timeout_secs` ran out, and was then closed; 0 when everything finished in time) | the drain is over; the process exits 0 next. A node asked before it dialed its head, or after it closed its links to start again for its head's new model, says only this, with `links_cut` 0: it had nothing left to let finish |
 | `fleet.node.joined` | `node`, `addr`, `models`, `context` | on a head: a node joined |
 | `fleet.node.rejoined` | `node`, `addr` | on a head: a node that had joined came back |
 | `fleet.node.refused` | `addr`, `reason`; `node` for one it removed | on a head: a node that dialed in was not taken. A node it removed is refused each time it dials back; this event comes the first time |

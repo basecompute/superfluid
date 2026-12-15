@@ -91,8 +91,13 @@ const MAX_LONE_PREFILL_TICK_SECS: f64 = 16.0;
 /// the tick in flight, so this bounds its time to first token.
 const OPEN_PREFILL_TICK_SECS: f64 = 0.5;
 /// And in tokens, whatever the learned rate says: an engine that returns
-/// before its GPU work ends makes an early tick look all but free.
-const OPEN_PREFILL_TICK_MAX: u32 = 1024;
+/// before its GPU work ends makes an early tick look all but free. One
+/// engine-sized chunk (4096 rows on an M5): at 1024, a fast model's
+/// newcomers prefilled ~1k tokens a tick whatever the half second allowed
+/// (Qwen4-35B-A3B on an M5 Ultra, ~9.5k tok/s; served 2 / 4 x 1k-token
+/// requests: 218 -> 233 / 332 -> 351 tok/s aggregate, time to first token
+/// 0.29 -> 0.23 / 0.54 -> 0.47 s).
+const OPEN_PREFILL_TICK_MAX: u32 = 4096;
 
 /// The open tick's target on an engine that ends a tick at its next step when a
 /// preempting request arrives.
@@ -108,6 +113,17 @@ const OPEN_PREFILL_TICK_SECS_LONE: f64 = 4.0;
 /// M5 Pro prefills ~3000 tok/s, so 2048-token ticks cut an 8k prompt into chunks
 /// half the engine's (3050 tok/s served against 3640 for its 4096-row chunks).
 const OPEN_PREFILL_TICK_MAX_LONE: u32 = 4096;
+
+/// A lone lane's cap on an engine that prefills more than that in one forward
+/// (`limits.prefill_chunk`): one whole engine chunk, up to the solo budget. A
+/// forward's fixed cost is paid per chunk (every expert's weights read once:
+/// ~45 ms on Qwen4-35B-A3B, M5 Ultra), and the engine sized its scratch for the
+/// chunk. Qwen4-35B-A3B Q4all on an M5 Ultra (16384-row chunks), served
+/// prefill at 4.8K / 17K / 34K-token prompts (oMLX protocol): 9.06K / 8.97K /
+/// 8.90K tok/s in 4096-token ticks, 10.0K / 9.6K / 9.2K in whole chunks.
+fn lone_prefill_max(engine_chunk: Option<u64>) -> u32 {
+    engine_chunk.map_or(0, |c| c.min(SOLO_PREFILL_BUDGET as u64) as u32).max(OPEN_PREFILL_TICK_MAX_LONE)
+}
 /// A lone lane's tick on an engine that never teaches the rate (one that fuses a
 /// lone prompt into its decode rounds reports no prefill phase): about the target
 /// for a large dense model (Qwen3.8-27B on an M5 Pro, ~600 tok/s).
@@ -316,12 +332,13 @@ impl LaneOutput {
         self.disp_tokens += tokens.len() as u32;
         let produced = self.disp_tokens;
         for run in self.disp_seg.split(tokens) {
-            let mut text = String::new();
-            for &t in &run.text {
-                text.push_str(&self.disp_utf8.push(&codec.token_bytes(t)));
-            }
             let channel = run.channel;
             let tool = channel == crate::wal::channel::TOOL_CALL;
+            let mut text = String::new();
+            for &t in &run.text {
+                let bytes = if tool { codec.tool_token_bytes(t) } else { codec.token_bytes(t) };
+                text.push_str(&self.disp_utf8.push(&bytes));
+            }
             // A tool-call run that only closes still says so: the stream finishes that call
             // there, before anything after it, and starts the next one afresh.
             let closes = tool && run.closes;
@@ -402,14 +419,19 @@ impl LaneOutput {
         let n_runs = runs.len().max(1);
         for (i, run) in runs.into_iter().enumerate() {
             let last = i + 1 == n_runs;
+            let channel = run.channel;
             let mut text = String::new();
             for &t in &run.text {
-                text.push_str(&self.utf8.push(&sink.codec.token_bytes(t)));
+                let bytes = if channel == crate::wal::channel::TOOL_CALL {
+                    sink.codec.tool_token_bytes(t)
+                } else {
+                    sink.codec.token_bytes(t)
+                };
+                text.push_str(&self.utf8.push(&bytes));
             }
             if last && terminal {
                 text.push_str(&self.utf8.flush());
             }
-            let channel = run.channel;
             let tool_closed = run.closes && channel == crate::wal::channel::TOOL_CALL;
             if channel == crate::wal::channel::TOOL_CALL {
                 self.tool_buf.push_str(&text);
@@ -819,6 +841,11 @@ fn proposal_config(id: &str, opts: &crate::SpeculationOptions) -> String {
         u8::from(throughput_gate),
         u8::from(bitexact),
     );
+    // The engine's repeatable-rounds switch, only when it was given (`--[no-]spec-deterministic`
+    // or the variable itself): a strategy the engine pins runs other rounds than the same one
+    // unpinned, so the two are not one configuration. Not given, the string is as it was.
+    let deterministic = std::env::var(crate::engine_flags::SPEC_DETERMINISTIC_ENV).ok();
+    cfg.push_str(&deterministic_key(deterministic.as_deref()));
     if id == "dspark" {
         let confidence = opts.dspark_confidence.or_else(|| {
             std::env::var("SUPERFLUID_DSPARK_CONFIDENCE")
@@ -831,6 +858,15 @@ fn proposal_config(id: &str, opts: &crate::SpeculationOptions) -> String {
         }
     }
     cfg
+}
+
+/// The proposal configuration's key for the engine's repeatable-rounds switch as its environment
+/// holds it (`raw`): empty when it was not given.
+fn deterministic_key(raw: Option<&str>) -> String {
+    match crate::engine_flags::spec_deterministic_given(raw) {
+        Some(on) => format!(",deterministic={}", u8::from(on)),
+        None => String::new(),
+    }
 }
 
 fn prefill_tick_cap(secs_per_token: f64, lone: bool) -> u32 {
@@ -883,16 +919,38 @@ struct PrefillBudget {
     left: u64,
     tail_capped: bool,
     held_below: Option<u8>,
+    /// The tick's one prefilling lane: a prompt just past the budget splits
+    /// in two even chunks (see `offer`).
+    lone: bool,
 }
 
 impl PrefillBudget {
     const TAIL_FLOOR: u64 = 256;
 
     fn new(budget: u64) -> Self {
-        PrefillBudget { left: budget, tail_capped: false, held_below: None }
+        PrefillBudget { left: budget, tail_capped: false, held_below: None, lone: false }
     }
 
+    fn lone(budget: u64) -> Self {
+        PrefillBudget { lone: true, ..Self::new(budget) }
+    }
+
+    /// Past the first completion, a prompt that fits in half again what is
+    /// left goes whole: cut, its rest is one more engine forward next tick,
+    /// and a forward's fixed cost (every expert's weights read once: ~45 ms
+    /// on Qwen4-35B-A3B, M5 Ultra) outweighs the wait it adds to the tick.
+    ///
+    /// A lone lane's prompt past the budget by less than half of it goes in
+    /// two even chunks (rounded up to 64 rows), not a full one and a sliver:
+    /// the sliver's forward costs that fixed cost for a few rows (4144 tokens:
+    /// 4096 rows in 420 ms, then 48 rows in 59 ms).
     fn offer(&self, want: u64) -> u64 {
+        if self.tail_capped && want <= self.left + self.left / 2 {
+            return want;
+        }
+        if self.lone && !self.tail_capped && want > self.left && want < self.left + self.left / 2 {
+            return (want.div_ceil(2).div_ceil(64) * 64).min(self.left);
+        }
         want.min(self.left)
     }
 
@@ -1063,11 +1121,12 @@ mod prefill_order_tests {
     fn an_open_tick_prefills_whole_chunks_for_about_half_a_second() {
         use super::open_prefill_tick_cap;
         assert_eq!(open_prefill_tick_cap(1.0 / 1200.0, super::OPEN_PREFILL_TICK_SECS), 512, "600 tokens round down to one chunk");
-        assert_eq!(open_prefill_tick_cap(1.0 / 5000.0, super::OPEN_PREFILL_TICK_SECS), 1024, "2500 tokens, at most two chunks");
+        assert_eq!(open_prefill_tick_cap(1.0 / 5000.0, super::OPEN_PREFILL_TICK_SECS), 2048, "2500 tokens round down to four chunks");
+        assert_eq!(open_prefill_tick_cap(1.0 / 9500.0, super::OPEN_PREFILL_TICK_SECS), 4096, "a 35B-A3B on an M5 Ultra: 4750 tokens, one engine chunk");
         assert_eq!(open_prefill_tick_cap(1.0, super::OPEN_PREFILL_TICK_SECS), 128, "never below one step");
         assert_eq!(open_prefill_tick_cap(1.0 / 330.0, super::OPEN_PREFILL_TICK_SECS), 128, "a 27B: 165 tokens round down to one step");
         assert_eq!(open_prefill_tick_cap(1.0 / 700.0, super::OPEN_PREFILL_TICK_SECS), 256, "350 tokens, two steps");
-        assert_eq!(open_prefill_tick_cap(1e-6, super::OPEN_PREFILL_TICK_SECS), 1024, "never above two chunks, whatever an early tick suggests");
+        assert_eq!(open_prefill_tick_cap(1e-6, super::OPEN_PREFILL_TICK_SECS), 4096, "never above an engine chunk, whatever an early tick suggests");
         assert_eq!(
             open_prefill_tick_cap(1.0 / 330.0, super::OPEN_PREFILL_TICK_SECS_YIELDING),
             512,
@@ -1078,6 +1137,13 @@ mod prefill_order_tests {
         assert_eq!(within(1.0 / 300.0, OPEN_PREFILL_TICK_SECS_LONE, OPEN_PREFILL_TICK_MAX_LONE), 1024, "1200 tokens round down to two chunks");
         assert_eq!(within(1.0 / 3000.0, OPEN_PREFILL_TICK_SECS_LONE, OPEN_PREFILL_TICK_MAX_LONE), 4096, "a lone 35B-A3B lane: a whole 4096-row chunk");
         assert_eq!(within(1e-6, OPEN_PREFILL_TICK_SECS_LONE, OPEN_PREFILL_TICK_MAX_LONE), 4096, "never above the lone cap");
+        let lone_max = super::lone_prefill_max;
+        assert_eq!(lone_max(None), 4096, "an engine that states no chunk: the lone cap");
+        assert_eq!(lone_max(Some(2048)), 4096, "never below the lone cap");
+        assert_eq!(lone_max(Some(16384)), 16384, "one whole engine chunk");
+        assert_eq!(lone_max(Some(65536)), super::SOLO_PREFILL_BUDGET, "at most the solo budget");
+        assert_eq!(within(1.0 / 9500.0, OPEN_PREFILL_TICK_SECS_LONE, lone_max(Some(16384))), 16384, "Qwen4-35B-A3B on an M5 Ultra: a whole 16384-row chunk");
+        assert_eq!(within(1.0 / 600.0, OPEN_PREFILL_TICK_SECS_LONE, lone_max(Some(16384))), 2048, "a slow model still bounds the tick by time");
         use super::open_prefill_tick_target as target;
         assert_eq!(target(true, false), super::OPEN_PREFILL_TICK_SECS_YIELDING, "agents alone, on an engine that yields");
         assert_eq!(target(true, true), super::OPEN_PREFILL_TICK_SECS, "a chat around: its next tokens wait out each tick");
@@ -1167,6 +1233,24 @@ mod prefill_order_tests {
         let g = grants(4096, &[1000, 300, 200, 4000]);
         assert_eq!(g, vec![1000, 300, 200, 500]);
         assert_eq!(grants(4096, &[3000, 3000]), vec![3000, 1096]);
+    }
+
+    #[test]
+    fn a_lone_prompt_just_past_the_budget_splits_evenly() {
+        let b = PrefillBudget::lone(4096);
+        assert_eq!(b.offer(4144), 2112, "two chunks of ~2072, not 4096 + 48");
+        assert_eq!(b.offer(6000), 3008);
+        assert_eq!(b.offer(6144), 4096, "half again past it: a full chunk first");
+        assert_eq!(b.offer(4000), 4000, "within the budget: whole");
+        assert_eq!(PrefillBudget::new(4096).offer(4144), 4096, "beside other lanes: as before");
+    }
+
+    #[test]
+    fn the_tail_takes_a_prompt_whole_when_it_fits_in_half_again() {
+        assert_eq!(grants(4096, &[709, 995, 1008]), vec![709, 995, 0], "the next 1k prompt finishes in this tick");
+        assert_eq!(grants(4096, &[1000, 1500]), vec![1000, 1500]);
+        assert_eq!(grants(4096, &[1000, 1501]), vec![1000, 1000], "past half again: cut as before");
+        assert_eq!(grants(1024, &[900, 200]), vec![900, 124], "within the budget's rest the cap stands");
     }
 
     #[test]
@@ -1290,6 +1374,16 @@ mod speculation_config_tests {
         );
         assert!(cfg.starts_with("max_draft=1,"));
         assert!(!cfg.contains("confidence="));
+    }
+
+    #[test]
+    fn the_deterministic_switch_is_part_of_the_proposal_only_when_given() {
+        // Not given, a strategy's configuration (and so its identity) is what it was before the flag.
+        assert_eq!(crate::scheduler::deterministic_key(None), "");
+        assert_eq!(crate::scheduler::deterministic_key(Some("")), "");
+        // Given, the pinned strategy and the unpinned one are two configurations.
+        assert_eq!(crate::scheduler::deterministic_key(Some("0")), ",deterministic=0");
+        assert_eq!(crate::scheduler::deterministic_key(Some("1")), ",deterministic=1");
     }
 }
 
@@ -1477,7 +1571,7 @@ impl From<&str> for ParkRefused {
 }
 
 enum ParkTask {
-    Write(Box<ParkJob>),
+    Write(Arc<ParkJob>),
     Remove { dir: PathBuf, session: u64 },
     /// A prompt prefix kept across restarts, found again by its tokens.
     WritePrefix { dir: PathBuf, tokens: Vec<u32>, encoding: u8, sealed: Vec<u8> },
@@ -1491,6 +1585,208 @@ struct ParkJob {
     encoding: u8,
     sealed: Vec<u8>,
     spaces: Option<Vec<park::ParkedSpace>>,
+}
+
+impl ParkJob {
+    /// The park as [`park::read`] gives it back once it is written.
+    fn parked(&self) -> park::Parked {
+        match &self.spaces {
+            Some(spaces) => park::Parked::spaces(self.covered, self.digest, spaces.clone()),
+            None => park::Parked::single(self.covered, self.digest, self.encoding, self.sealed.clone()),
+        }
+    }
+
+    fn write(&self) -> std::io::Result<()> {
+        match &self.spaces {
+            Some(spaces) => park::write_v3(&self.dir, self.session, self.covered, self.digest, spaces),
+            None => park::write(&self.dir, self.session, self.covered, self.digest, self.encoding, &self.sealed),
+        }
+    }
+}
+
+/// The parks handed to the writer and not on disk yet, by session. A session readmitted soon
+/// after it was preempted, as an agent is once the chat that preempted it answers, may come
+/// back before its park is written, and resumes from the copy here: without it, it started
+/// cold. The copy is the one the writer holds, so it costs no more memory.
+#[derive(Clone, Default)]
+struct ParksInFlight(Arc<Mutex<HashMap<u64, Arc<ParkJob>>>>);
+
+impl ParksInFlight {
+    /// Hands `job` to the writer without waiting, and keeps it here until the writer is done
+    /// with it. The lock is held across the send, so the writer's [`Self::done`] runs before it
+    /// or after it, never between: a job the writer takes is always found here, and when the
+    /// writer's queue is full, the park `job` replaced goes back only if it is still in flight.
+    fn send(
+        &self,
+        tx: &std::sync::mpsc::SyncSender<ParkTask>,
+        job: Arc<ParkJob>,
+    ) -> Result<(), std::sync::mpsc::TrySendError<ParkTask>> {
+        let session = job.session;
+        let mut parks = self.0.lock().expect("parks in flight");
+        let replaced = parks.insert(session, Arc::clone(&job));
+        let sent = tx.try_send(ParkTask::Write(job));
+        if sent.is_err() {
+            match replaced {
+                Some(older) => parks.insert(session, older),
+                None => parks.remove(&session),
+            };
+        }
+        sent
+    }
+
+    /// The writer is done with `job`, written or not. A newer park of the same session stays.
+    fn done(&self, job: &Arc<ParkJob>) {
+        let mut parks = self.0.lock().expect("parks in flight");
+        if parks.get(&job.session).is_some_and(|held| Arc::ptr_eq(held, job)) {
+            parks.remove(&job.session);
+        }
+    }
+
+    /// The session's park is being removed: it resumes from it no more.
+    fn forget(&self, session: u64) {
+        self.0.lock().expect("parks in flight").remove(&session);
+    }
+
+    fn parked(&self, session: u64) -> Option<park::Parked> {
+        let job = self.0.lock().expect("parks in flight").get(&session).cloned();
+        job.map(|job| job.parked())
+    }
+}
+
+#[cfg(test)]
+mod parks_in_flight_tests {
+    use super::*;
+    use superfluid_abi::space_kind;
+
+    fn dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("superfluid-parks-in-flight-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        dir
+    }
+
+    fn single(dir: &std::path::Path, session: u64, fill: u8) -> Arc<ParkJob> {
+        Arc::new(ParkJob {
+            dir: dir.to_path_buf(),
+            session,
+            covered: 256,
+            digest: 0xfeed,
+            encoding: encoding::LOSSLESS,
+            sealed: vec![fill; 64],
+            spaces: None,
+        })
+    }
+
+    #[test]
+    fn a_park_in_flight_reads_as_its_file_will() {
+        let dir = dir("as-written");
+        let multi = Arc::new(ParkJob {
+            dir: dir.clone(),
+            session: 8,
+            covered: 512,
+            digest: 0xbeef,
+            encoding: encoding::Q8,
+            sealed: Vec::new(),
+            spaces: Some(vec![
+                park::ParkedSpace { space_id: 2, kind: space_kind::RECURRENT_BLOB, encoding: encoding::LOSSLESS, sealed: vec![3; 40] },
+                park::ParkedSpace { space_id: 1, kind: space_kind::PAGED_TOKEN_KV, encoding: encoding::Q8, sealed: vec![5; 96] },
+            ]),
+        });
+        for job in [single(&dir, 7, 9), multi] {
+            let in_flight = ParksInFlight::default();
+            let (tx, _rx) = std::sync::mpsc::sync_channel(1);
+            assert!(in_flight.send(&tx, Arc::clone(&job)).is_ok());
+            let before = in_flight.parked(job.session).expect("in flight");
+            job.write().unwrap();
+            assert_eq!(park::read(&dir, job.session), Some(before), "session {}", job.session);
+            in_flight.done(&job);
+            assert_eq!(in_flight.parked(job.session), None, "written, it is read from its file");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// What the writer took off the queue: the job, for its `done`.
+    fn taken(rx: &std::sync::mpsc::Receiver<ParkTask>) -> Arc<ParkJob> {
+        match rx.try_recv() {
+            Ok(ParkTask::Write(job)) => job,
+            _ => panic!("a park write was queued"),
+        }
+    }
+
+    #[test]
+    fn the_newest_park_of_a_session_stands_until_it_is_written_or_removed() {
+        let dir = dir("newest");
+        let in_flight = ParksInFlight::default();
+        let (older, newer) = (single(&dir, 7, 1), single(&dir, 7, 2));
+        let (tx, rx) = std::sync::mpsc::sync_channel(2);
+        in_flight.send(&tx, Arc::clone(&older)).unwrap();
+        in_flight.send(&tx, Arc::clone(&newer)).unwrap();
+        // The older write ends first, as the one writer takes them in order.
+        in_flight.done(&taken(&rx));
+        assert_eq!(in_flight.parked(7), Some(newer.parked()));
+        in_flight.done(&taken(&rx));
+        assert_eq!(in_flight.parked(7), None);
+
+        // A session whose park is removed resumes from it no more, and the write's end does not
+        // bring it back.
+        in_flight.send(&tx, Arc::clone(&older)).unwrap();
+        in_flight.forget(7);
+        assert_eq!(in_flight.parked(7), None);
+        in_flight.done(&taken(&rx));
+        assert_eq!(in_flight.parked(7), None);
+    }
+
+    #[test]
+    fn a_park_the_full_queue_refuses_leaves_only_a_park_still_in_flight() {
+        let dir = dir("refused");
+        let in_flight = ParksInFlight::default();
+        let (older, newer, other) = (single(&dir, 7, 1), single(&dir, 7, 2), single(&dir, 9, 3));
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+
+        // The older park still waits in the queue: it is what the session resumes from.
+        in_flight.send(&tx, Arc::clone(&older)).unwrap();
+        assert!(in_flight.send(&tx, Arc::clone(&newer)).is_err());
+        assert_eq!(in_flight.parked(7), Some(older.parked()));
+        in_flight.done(&taken(&rx));
+        assert_eq!(in_flight.parked(7), None);
+
+        // The older park was written before the newer one was refused: nothing of the session
+        // stays, since no write is left to take it out again.
+        in_flight.send(&tx, Arc::clone(&older)).unwrap();
+        in_flight.done(&taken(&rx));
+        in_flight.send(&tx, Arc::clone(&other)).unwrap();
+        assert!(in_flight.send(&tx, Arc::clone(&newer)).is_err());
+        assert_eq!(in_flight.parked(7), None);
+        assert_eq!(in_flight.parked(9), Some(other.parked()));
+    }
+
+    #[test]
+    fn every_park_leaves_once_the_writer_is_done_whatever_the_queue_refused() {
+        // A writer as the scheduler's, against parks sent faster than it takes them, so the
+        // queue is often full and writes end between a send and its refusal. Each session parks
+        // twice and no more: a park left behind is not replaced by a later one of its session.
+        let dir = dir("drained");
+        let in_flight = ParksInFlight::default();
+        let (tx, rx) = std::sync::mpsc::sync_channel::<ParkTask>(1);
+        let writer = {
+            let in_flight = in_flight.clone();
+            std::thread::spawn(move || {
+                while let Ok(ParkTask::Write(job)) = rx.recv() {
+                    std::thread::yield_now();
+                    in_flight.done(&job);
+                }
+            })
+        };
+        let mut refused = 0;
+        for n in 0..20_000u64 {
+            if in_flight.send(&tx, single(&dir, n / 2, n as u8)).is_err() {
+                refused += 1;
+            }
+        }
+        drop(tx);
+        writer.join().unwrap();
+        assert!(refused > 0, "the queue never filled");
+        assert!(in_flight.0.lock().unwrap().is_empty(), "a park outlived its write ({refused} refused)");
+    }
 }
 
 pub struct Scheduler {
@@ -1510,6 +1806,7 @@ pub struct Scheduler {
     park_lossy: bool,
     trace_scope: crate::otlp::TraceScope,
     park_tx: Option<std::sync::mpsc::SyncSender<ParkTask>>,
+    parks_in_flight: ParksInFlight,
     ephemeral_parked: std::collections::HashSet<u64>,
     /// Prompt prefixes kept on disk (newest first) and the tokens each covers.
     prefixes: Vec<(PathBuf, Vec<u32>)>,
@@ -1527,6 +1824,9 @@ pub struct Scheduler {
     tick_shape: TickShape,
     prefill_budget: u32,
     prefill_budget_fixed: bool,
+    /// The operator named a number of tokens (`--prefill-budget N`, N not 0): no tick prefills more, a lone
+    /// prompt's on an engine with a larger chunk included.
+    prefill_budget_named: bool,
     decode_round_secs: Option<f64>,
     prefill_secs_per_token: Option<f64>,
     just_retired: bool,
@@ -1594,9 +1894,11 @@ impl Scheduler {
                 };
                 let lossy_allowed = host.lossy_park_allowed();
                 let tick_shape = if host.round_granular() { ROUND_TICKS } else { NATIVE_TICKS };
+                let parks_in_flight = ParksInFlight::default();
                 let (park_tx, park_writer) = if opts.park_dir.is_some() && park_refused.is_none() {
                     let (tx, rx) = std::sync::mpsc::sync_channel::<ParkTask>(4);
                     let park_budget = opts.park_budget_bytes;
+                    let in_flight = parks_in_flight.clone();
                     let writer = std::thread::Builder::new()
                         .name("superfluid-park-writer".into())
                         .spawn(move || {
@@ -1617,29 +1919,13 @@ impl Scheduler {
                                         continue;
                                     }
                                 };
-                                let res = match &job.spaces {
-                                    Some(spaces) => park::write_v3(
-                                        &job.dir,
-                                        job.session,
-                                        job.covered,
-                                        job.digest,
-                                        spaces,
-                                    ),
-                                    None => park::write(
-                                        &job.dir,
-                                        job.session,
-                                        job.covered,
-                                        job.digest,
-                                        job.encoding,
-                                        &job.sealed,
-                                    ),
-                                };
-                                if let Err(e) = res {
+                                if let Err(e) = job.write() {
                                     eprintln!(
                                         "[superfluid] park write failed (session {}): {e}",
                                         job.session
                                     );
                                 }
+                                in_flight.done(&job);
                                 if park_budget > 0 {
                                     let freed = park::sweep(&job.dir, park_budget);
                                     if freed > 0 {
@@ -1680,6 +1966,7 @@ impl Scheduler {
                     park_lossy: opts.park_lossy && lossy_allowed,
                     trace_scope: opts.trace_scope.clone(),
                     park_tx,
+                    parks_in_flight,
                     park_writer,
                     ephemeral_parked: std::collections::HashSet::new(),
                     prefixes,
@@ -1714,6 +2001,7 @@ impl Scheduler {
                         opts.prefill_budget.clamp(64, PREFILL_BUDGET)
                     },
                     prefill_budget_fixed: opts.prefill_budget != 0,
+                    prefill_budget_named: opts.prefill_budget_given && opts.prefill_budget != 0,
                     decode_round_secs: None,
                     prefill_secs_per_token: None,
                     just_retired: false,
@@ -2852,7 +3140,8 @@ impl Scheduler {
         let Some(dir) = self.park_dir.clone() else {
             return (seed_handle, warm_prefix);
         };
-        let Some(p) = park::read(&dir, job.session) else {
+        // A park still on its way to disk is newer than any file the session has there.
+        let Some(p) = self.parks_in_flight.parked(job.session).or_else(|| park::read(&dir, job.session)) else {
             return self.resume_from_prefix(job, span, page, seed_handle, warm_prefix);
         };
         if p.multi_space {
@@ -3246,6 +3535,7 @@ impl Scheduler {
         if !self.ephemeral_parked.remove(&session) {
             return;
         }
+        self.parks_in_flight.forget(session);
         let Some(dir) = self.park_dir.clone() else {
             return;
         };
@@ -3392,12 +3682,10 @@ impl Scheduler {
             sealed,
             spaces: None,
         };
-        match self
-            .park_tx
-            .as_ref()
-            .expect("writer exists with park_dir")
-            .try_send(ParkTask::Write(Box::new(job)))
-        {
+        let sent = self
+            .parks_in_flight
+            .send(self.park_tx.as_ref().expect("writer exists with park_dir"), Arc::new(job));
+        match sent {
             Ok(()) => {
                 if self.lanes[i].job.extras.ephemeral {
                     self.ephemeral_parked.insert(session);
@@ -3534,12 +3822,10 @@ impl Scheduler {
             sealed: Vec::new(),
             spaces: Some(parked),
         };
-        match self
-            .park_tx
-            .as_ref()
-            .expect("writer exists with park_dir")
-            .try_send(ParkTask::Write(Box::new(job)))
-        {
+        let sent = self
+            .parks_in_flight
+            .send(self.park_tx.as_ref().expect("writer exists with park_dir"), Arc::new(job));
+        match sent {
             Ok(()) => {
                 if self.lanes[i].job.extras.ephemeral {
                     self.ephemeral_parked.insert(session);
@@ -3870,10 +4156,14 @@ impl Scheduler {
                 (a, b) => a.or(b),
             };
             let lone = self.live_lanes() == 1 && self.queued() == 0;
+            // Media lanes keep the per-tick ceiling (the media run-size limit).
+            let lone_max = if self.lanes.iter().any(|l| !l.job.media.is_empty()) {
+                OPEN_PREFILL_TICK_MAX_LONE
+            } else {
+                lone_prefill_max(self.host.capabilities().read().expect("capability record").limit("prefill_chunk"))
+            };
             let cap = match spt.filter(|&t| t > 0.0 && self.prefill_rate_samples >= 2) {
-                Some(spt) if lone => {
-                    open_prefill_tick_cap_within(spt, OPEN_PREFILL_TICK_SECS_LONE, OPEN_PREFILL_TICK_MAX_LONE)
-                }
+                Some(spt) if lone => open_prefill_tick_cap_within(spt, OPEN_PREFILL_TICK_SECS_LONE, lone_max),
                 // A lone lane on an engine that has not taught the rate (one that
                 // fuses a lone prompt into its decode rounds reports no prefill
                 // phase, so it never does): a whole lone-sized chunk.
@@ -3887,7 +4177,15 @@ impl Scheduler {
                 }
                 None => 512,
             };
-            self.prefill_budget.min(cap)
+            // Past the per-tick ceiling only for a lone lane (the budget paces
+            // prefill beside decode, and there is none), and only past the
+            // default budget, or the adaptive one at its ceiling: a number the
+            // operator named bounds every tick, the default's own 4096 too.
+            if lone && cap > PREFILL_BUDGET && self.prefill_budget >= PREFILL_BUDGET && !self.prefill_budget_named {
+                cap
+            } else {
+                self.prefill_budget.min(cap)
+            }
         } else if let Some(cap) = solo_budget.filter(|&cap| cap > self.prefill_budget) {
             cap
         } else {
@@ -3935,7 +4233,11 @@ impl Scheduler {
             .count()
             + self.queues.iter().map(|q| q.jobs.len()).sum::<usize>();
         self.plan_prefix_checkpoints();
-        let mut budget = PrefillBudget::new(tick_prefill_budget as u64);
+        let mut budget = if prefill_demand_lanes == 1 {
+            PrefillBudget::lone(tick_prefill_budget as u64)
+        } else {
+            PrefillBudget::new(tick_prefill_budget as u64)
+        };
         let media_one_run = media_one_run_a_chunk(
             self.host.capabilities().read().expect("capability record").get("serving", "media_runs_per_chunk"),
             self.lanes.iter().any(|l| matches!(l.phase, LanePhase::Decoding) && !l.preempted),

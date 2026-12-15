@@ -110,6 +110,7 @@ fn json(body: &str) -> Value {
 /// server's own prompt cache held.
 const VOLATILE: &[&str] = &[
     "id",
+    "timings",
     "item_id",
     "created",
     "created_at",

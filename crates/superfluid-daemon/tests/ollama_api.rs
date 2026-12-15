@@ -247,6 +247,32 @@ fn tool_calls_arrive_as_objects_once_and_can_be_returned_with_results() {
     }
 }
 
+/// The chat endpoint hands on the ids the Chat Completions path gives its tool calls, and a
+/// client pairs a result with its call by them.
+#[test]
+fn tool_call_ids_do_not_repeat_across_requests() {
+    let mut script = vec![MOCK_TOOL_OPEN];
+    script.extend(MockCodec.encode(r#"{"name":"weather","arguments":{"city":"Paris"}}"#));
+    script.push(MOCK_TOOL_CLOSE);
+    let addr = scripted(script);
+    let mut seen: Vec<String> = Vec::new();
+    for stream in [false, true, false, true] {
+        let mut body = query(stream);
+        body["tools"] = json!([{"type":"function","function":{"name":"weather","parameters":{"type":"object","properties":{"city":{"type":"string"}}}}}]);
+        let (status, _, text) = post(addr, "/api/chat", body);
+        assert_eq!(status, 200, "{text}");
+        let ids: Vec<String> = frames(&text)
+            .iter()
+            .filter_map(|v| v["message"]["tool_calls"].as_array())
+            .flatten()
+            .filter_map(|c| c["id"].as_str().map(str::to_string))
+            .collect();
+        assert_eq!(ids.len(), 1, "one call with an id (stream: {stream}): {text}");
+        assert!(!seen.contains(&ids[0]), "tool call id {} repeats one of {seen:?}", ids[0]);
+        seen.extend(ids);
+    }
+}
+
 #[test]
 fn stop_sequences_are_held_back_across_ndjson_records() {
     let addr = scripted(MockCodec.encode("hello STOP hidden"));

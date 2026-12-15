@@ -48,6 +48,8 @@ fn join(head: String, identity: &'static str, lanes: u32) {
     }
 }
 
+/// Polls until `ok`. A node counts in `load()` from the moment the head lists it, which is before
+/// it is up and can be placed on: a wait for a node to use asks for `status()[i].up` too.
 fn wait_for(what: &str, mut ok: impl FnMut() -> bool) {
     let deadline = Instant::now() + Duration::from_secs(10);
     while !ok() {
@@ -68,7 +70,7 @@ fn a_node_that_dials_in_is_adopted_and_serves_a_session() {
     assert!(manager.load().is_empty(), "no node yet");
 
     join(head_addr.clone(), "box-a", 1);
-    wait_for("the node joined", || manager.load().len() == 1);
+    wait_for("the node joined", || manager.load().len() == 1 && manager.status()[0].up);
     let report = manager.probe();
     assert_eq!(report.len(), 1);
     let node = report[0].as_ref().expect("the joined node answers");
@@ -85,7 +87,7 @@ fn a_node_that_dials_in_is_adopted_and_serves_a_session() {
     manager.finish(1);
 
     join(head_addr, "box-b", 1);
-    wait_for("a second node joined", || manager.load().len() == 2);
+    wait_for("a second node joined", || manager.load().len() == 2 && manager.status().iter().all(|n| n.up));
 }
 
 #[test]
@@ -98,7 +100,7 @@ fn a_node_dials_once_per_lane_and_serves_that_many_at_once() {
     let models = HeadModels::fixed(Arc::clone(&m), vec!["mock".into()]);
     std::thread::spawn(move || accept_nodes(listener, m, TOKEN.to_vec(), models));
     join(head_addr, "box-c", 3);
-    wait_for("three connections", || manager.load().len() == 1 && manager.connections(0) == 3);
+    wait_for("three connections", || manager.load().len() == 1 && manager.status()[0].up && manager.connections(0) == 3);
     let params = GenParams::default();
     let prompts: Vec<Vec<u32>> = (0..3).map(|k| (100 * k..100 * k + 24).collect()).collect();
     for (k, p) in prompts.iter().enumerate() {
@@ -118,6 +120,46 @@ fn a_node_dials_once_per_lane_and_serves_that_many_at_once() {
         assert_eq!(outs[k], local, "session {} matches a local daemon", k + 1);
         manager.finish(k as u64 + 1);
     }
+}
+
+/// One of a joined node's links is lost while the head is not reading it (the lane dials again
+/// in a moment): a session placed meanwhile goes to the node's other lane. The head used to
+/// find the dead link in the slot it tried first, take the whole node for gone ("left; waiting
+/// for it to join again") and close the lane that was still up.
+#[test]
+fn a_session_is_placed_on_a_joined_nodes_other_lane_when_one_link_is_lost() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let head_addr = listener.local_addr().unwrap().to_string();
+    let lease = Lease { duration_ms: 60_000, renew_by_ms: 40_000 };
+    let manager = Arc::new(FleetManager::with_options(Vec::new(), PlacementPolicy::LoadAware, lease, 90, 1));
+    let m = Arc::clone(&manager);
+    let models = HeadModels::fixed(Arc::clone(&m), vec!["mock".into()]);
+    std::thread::spawn(move || accept_nodes(listener, m, TOKEN.to_vec(), models));
+
+    let node = NodeAgent::new(Arc::new(mock_daemon()), "box-l", "mock").with_max_lanes(2).with_auth(TOKEN.to_vec());
+    // One lane at a time, so the first is in the slot a placement tries first.
+    let dial = |lanes: usize| {
+        let link = TcpStream::connect(&head_addr).unwrap();
+        let its_link = link.try_clone().unwrap();
+        let mut conn = node.connection();
+        let served = std::thread::spawn(move || {
+            let ep = Endpoint::from_tcp_secure(link, TOKEN, Role::Responder, Duration::from_secs(5)).unwrap();
+            let _ = conn.serve(ep);
+        });
+        wait_for("the lane joined", || manager.load().len() == 1 && manager.status()[0].up && manager.connections(0) == lanes);
+        (its_link, served)
+    };
+    let (first, first_served) = dial(1);
+    let (_second, _second_served) = dial(2);
+    first.shutdown(std::net::Shutdown::Both).unwrap();
+    first_served.join().unwrap();
+
+    let params = GenParams::default();
+    let prompt: Vec<u32> = (400..424).collect();
+    manager.place(1, params, 0, "chatml", "mock", &prompt, 8).expect("placed on the lane still up");
+    let (local, _) = mock_daemon().generate_tokens(prompt, params, 8, 0).unwrap();
+    assert_eq!(manager.generate(1, 8, 60_000).expect("generated").tokens, local);
+    manager.finish(1);
 }
 
 #[test]
@@ -144,7 +186,7 @@ fn a_joined_node_keeps_a_connection_for_short_calls_when_its_head_asks() {
     }
     asked.recv_timeout(Duration::from_secs(10)).expect("the head asks for a connection for short calls");
     keep_dialing(head_addr, node.connection());
-    wait_for("both lanes' connections", || manager.load().len() == 1 && manager.connections(0) == 2);
+    wait_for("both lanes' connections", || manager.load().len() == 1 && manager.status()[0].up && manager.connections(0) == 2);
 
     // Both lanes generating, a state operation does not wait for either to end.
     let params = GenParams::default();
@@ -187,7 +229,7 @@ fn a_session_goes_to_a_joined_nodes_idle_lane_rather_than_wait_behind_a_generati
     for _ in 0..2 {
         keep_dialing(head_addr.clone(), node.connection());
     }
-    wait_for("both lanes' connections", || manager.load().len() == 1 && manager.connections(0) == 2);
+    wait_for("both lanes' connections", || manager.load().len() == 1 && manager.status()[0].up && manager.connections(0) == 2);
 
     // A long generation holds one lane; short ones come and go on the other. Lanes taken in
     // turn would put the second short one behind the long one.
@@ -209,6 +251,165 @@ fn a_session_goes_to_a_joined_nodes_idle_lane_rather_than_wait_behind_a_generati
     }
     let shorts_done = Instant::now();
     assert!(shorts_done < long.join().unwrap(), "a short session waited for the long generation to end");
+}
+
+/// A node told to leave answers nothing more on a lane with nothing running: a generation the
+/// head sends it then, one already on its way included, finds the link closed unanswered, and
+/// the head runs it on another node.
+#[test]
+fn a_generation_sent_to_a_leaving_node_runs_on_another() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let head_addr = listener.local_addr().unwrap().to_string();
+    let lease = Lease { duration_ms: 60_000, renew_by_ms: 40_000 };
+    let manager = Arc::new(FleetManager::with_options(Vec::new(), PlacementPolicy::LoadAware, lease, 90, 1));
+    let m = Arc::clone(&manager);
+    let models = HeadModels::fixed(Arc::clone(&m), vec!["mock".into()]);
+    std::thread::spawn(move || accept_nodes(listener, m, TOKEN.to_vec(), models));
+
+    // One lane, served once: a node that leaves dials no more.
+    let leaving = NodeAgent::new(Arc::new(mock_daemon()), "box-f", "mock").with_max_lanes(1).with_auth(TOKEN.to_vec());
+    let mut conn = leaving.connection();
+    let at = head_addr.clone();
+    let served = std::thread::spawn(move || {
+        let ep = Endpoint::from_tcp_secure(TcpStream::connect(at).unwrap(), TOKEN, Role::Responder, Duration::from_secs(5)).unwrap();
+        conn.serve(ep).is_ok()
+    });
+    wait_for("the first node joined", || manager.status().first().is_some_and(|n| n.up));
+    let prompt: Vec<u32> = (400..432).collect();
+    let params = GenParams::default();
+    assert_eq!(manager.place(1, params, 0, "chatml", "mock", &prompt, 8).expect("placed"), 0);
+    join(head_addr, "box-g", 1);
+    wait_for("the second node joined", || manager.status().len() == 2 && manager.status().iter().all(|n| n.up));
+
+    leaving.leave();
+    let gen = manager.generate(1, 8, 60_000).expect("generated on the other node");
+    let (local, _) = mock_daemon().generate_tokens(prompt, params, 8, 0).unwrap();
+    assert_eq!(gen.tokens, local);
+    assert_eq!(manager.load(), vec![0, 1], "the session moved to the node that stayed");
+    assert!(served.join().unwrap(), "the leaving node's lane ended");
+}
+
+/// The read a lane is blocked in when its node is told to leave brings a generation the head
+/// sent just then: the lane closes without starting it.
+#[test]
+fn a_leaving_node_does_not_start_a_generation_it_read_after_it_was_told() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let at = listener.local_addr().unwrap().to_string();
+    let leaving = NodeAgent::new(Arc::new(mock_daemon()), "box-h", "mock").with_max_lanes(1).with_auth(TOKEN.to_vec());
+    let mut conn = leaving.connection();
+    let served = std::thread::spawn(move || {
+        let ep = Endpoint::from_tcp_secure(TcpStream::connect(at).unwrap(), TOKEN, Role::Responder, Duration::from_secs(5)).unwrap();
+        conn.serve(ep).is_ok()
+    });
+    let mut head = superfluid_daemon::fleet::FleetHead::accept(listener.accept().unwrap().0, TOKEN.to_vec()).unwrap();
+    let lease = Lease { duration_ms: 60_000, renew_by_ms: 40_000 };
+    head.assign(1, GenParams::default(), 0, "chatml", lease).unwrap();
+    head.append(1, &(400..432).collect::<Vec<u32>>()).unwrap();
+    // Long enough for the lane to take both and wait in a read again.
+    std::thread::sleep(Duration::from_millis(200));
+    leaving.leave();
+    assert!(head.generate(1, 8, 10_000).is_err(), "the leaving lane closed rather than run it");
+    assert!(served.join().unwrap(), "the lane ended");
+}
+
+/// Encodes any text as more tokens than a socket's buffers hold, so the answer to one
+/// tokenize waits on the head to read it.
+struct Wide;
+
+impl superfluid_engine::Tokenizer for Wide {
+    fn encode(&self, _text: &str) -> Vec<u32> {
+        // Four bytes each on the wire: 14 MB, under a frame's 16 MiB.
+        vec![1 << 21; 3_500_000]
+    }
+    fn token_bytes(&self, token: u32) -> Vec<u8> {
+        vec![token as u8]
+    }
+    fn vocab_size(&self) -> u32 {
+        4
+    }
+    fn special_tokens(&self) -> Vec<(String, u32)> {
+        Vec::new()
+    }
+    fn bos_token(&self) -> Option<u32> {
+        None
+    }
+    fn eos_token(&self) -> u32 {
+        0
+    }
+    fn chat_template_jinja(&self) -> String {
+        String::new()
+    }
+}
+
+/// A lane stuck sending to a head that has stopped reading does not hold up the node's leave,
+/// so a drain's deadline starts, and its links can be cut, whatever the head does.
+#[test]
+fn a_leave_is_not_held_up_by_a_lane_stuck_sending() {
+    use std::io::{Read, Write};
+    use std::sync::atomic::AtomicBool;
+    let head_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let head_at = head_listener.local_addr().unwrap();
+    // Between the node and its head: passes everything until `stalled`, then stops reading what
+    // the node sends.
+    let proxy = TcpListener::bind("127.0.0.1:0").unwrap();
+    let proxy_at = proxy.local_addr().unwrap().to_string();
+    let stalled = Arc::new(AtomicBool::new(false));
+    let node = NodeAgent::new(Arc::new(mock_daemon()), "box-w", "mock")
+        .with_max_lanes(1)
+        .with_auth(TOKEN.to_vec())
+        .with_tokenizer_of(Arc::new(Wide));
+    let mut conn = node.connection();
+    // The node's own end of its link, kept to cut it as a node's drain does (`Links::stop`).
+    let link = TcpStream::connect(proxy_at).unwrap();
+    let its_link = link.try_clone().unwrap();
+    let served = std::thread::spawn(move || {
+        let ep = Endpoint::from_tcp_secure(link, TOKEN, Role::Responder, Duration::from_secs(5)).unwrap();
+        let _ = conn.serve(ep);
+    });
+    let from_node = proxy.accept().unwrap().0;
+    let to_head = TcpStream::connect(head_at).unwrap();
+    let (mut down_in, mut down_out) = (to_head.try_clone().unwrap(), from_node.try_clone().unwrap());
+    std::thread::spawn(move || {
+        let _ = std::io::copy(&mut down_in, &mut down_out);
+    });
+    let (mut up_in, mut up_out, stop) = (from_node.try_clone().unwrap(), to_head.try_clone().unwrap(), Arc::clone(&stalled));
+    std::thread::spawn(move || {
+        let mut buf = [0u8; 16 * 1024];
+        while !stop.load(Ordering::SeqCst) {
+            match up_in.read(&mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    if up_out.write_all(&buf[..n]).is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+    });
+    let mut head = superfluid_daemon::fleet::FleetHead::accept(head_listener.accept().unwrap().0, TOKEN.to_vec()).unwrap();
+    stalled.store(true, Ordering::SeqCst);
+    // The read that is under way when it stalls passes one last piece on.
+    std::thread::spawn(move || {
+        let _ = head.tokenize("mock", superfluid_proto::linkf::TokenizeMsg::Encode("anything".into()));
+    });
+    // Long enough for the lane to take the request and fill the socket with its answer.
+    std::thread::sleep(Duration::from_millis(500));
+
+    let (left_tx, left) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        node.leave();
+        let _ = left_tx.send(());
+    });
+    let returned = left.recv_timeout(Duration::from_secs(5)).is_ok();
+    // Unstick the lane whatever happened, so the test ends: by its own end of the link, which
+    // fails the send it is blocked in. Closing the far end does not on Linux, where a peer
+    // that shut down resets the link only when more data reaches it, and none does while its
+    // receive window is shut; the lane then stayed in its send and this test never ended.
+    let _ = its_link.shutdown(std::net::Shutdown::Both);
+    let _ = from_node.shutdown(std::net::Shutdown::Both);
+    let _ = to_head.shutdown(std::net::Shutdown::Both);
+    assert!(returned, "the leave waited on a lane stuck sending to the head");
+    served.join().unwrap();
 }
 
 #[test]
@@ -275,7 +476,7 @@ fn a_head_reports_what_its_nodes_schedulers_count_per_node_and_summed() {
     for _ in 0..2 {
         keep_dialing(head_addr.clone(), node.connection());
     }
-    wait_for("the node joined", || manager.load().len() == 1);
+    wait_for("both lanes' connections", || manager.load().len() == 1 && manager.status()[0].up && manager.connections(0) == 2);
 
     let mut prompt = Vec::new();
     for _ in 0..8 {

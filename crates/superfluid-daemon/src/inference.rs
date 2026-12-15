@@ -375,7 +375,7 @@ pub(crate) fn grammar_handle_for(
         }
         None => Ok(None),
         Some(s) => {
-            if let Some(tag) = daemon.response_format_tag(&s) {
+            if let Some(tag) = daemon.response_format_tag(&s, &req.template_kwargs()) {
                 return match daemon.grammar_create_structural(&tag) {
                     Ok(h) if h != 0 => Ok(Some(h)),
                     _ => Err(DaemonError::Constraint(
@@ -1278,10 +1278,27 @@ fn prefill_rate(prompt: u64, cached: u64, ttft: Option<std::time::Duration>) -> 
         .unwrap_or_else(|| "-".into())
 }
 
+/// The decode worth a rate: some tokens, over at least a millisecond each (a span shorter than
+/// that is a tick's batch handed over at once, not a decode).
+fn timed_decode(tokens: u64, span: Option<std::time::Duration>) -> Option<(u64, std::time::Duration)> {
+    span.filter(|d| tokens > 0 && d.as_millis() as u64 >= tokens).map(|d| (tokens, d))
+}
+
 fn decode_rate(tokens: u64, span: Option<std::time::Duration>) -> String {
-    span.filter(|d| tokens > 0 && d.as_millis() as u64 >= tokens)
-        .map(|d| format!("{:.1}", tokens as f64 / d.as_secs_f64()))
+    timed_decode(tokens, span)
+        .map(|(n, d)| format!("{:.1}", n as f64 / d.as_secs_f64()))
         .unwrap_or_else(|| "-".into())
+}
+
+/// The figures of the access-log line, for the reply's own usage.
+fn timings_of(prompt: u64, cached: u64, ttft: Option<std::time::Duration>, decode: &DecodeSpan) -> crate::generation_output::Timings {
+    let (tokens, span) = decode.measured();
+    let ms = |d: std::time::Duration| d.as_secs_f64() * 1000.0;
+    crate::generation_output::Timings {
+        prompt_n: prompt - cached.min(prompt),
+        prompt_ms: ttft.map(ms).unwrap_or(0.0),
+        predicted: timed_decode(tokens, span).map(|(n, d)| (n, ms(d))),
+    }
 }
 
 pub(crate) fn access_log(
@@ -1292,17 +1309,18 @@ pub(crate) fn access_log(
     completion: u64,
     timing: GenTiming,
     finish: &str,
-) {
+) -> crate::generation_output::Timings {
     let GenTiming { t0, first, decode } = timing;
     let total_ms = t0.elapsed().as_millis();
     let ttft = first.map(|f| f.saturating_duration_since(t0));
     let (decode_tokens, decode_span) = decode.measured();
     let prefill = prefill_rate(prompt, cached, ttft);
-    let decode = decode_rate(decode_tokens, decode_span);
+    let rate = decode_rate(decode_tokens, decode_span);
     tracing::info!(
-        "<-- 200 {route} model={model} prompt={prompt} cached={cached} completion={completion} ttft={}ms prefill={prefill} tok/s decode={decode} tok/s total={total_ms}ms finish={finish}",
+        "<-- 200 {route} model={model} prompt={prompt} cached={cached} completion={completion} ttft={}ms prefill={prefill} tok/s decode={rate} tok/s total={total_ms}ms finish={finish}",
         ttft.map(|d| d.as_millis()).unwrap_or(0),
     );
+    timings_of(prompt, cached, ttft, &decode)
 }
 
 pub(crate) fn extras_of(
@@ -2099,15 +2117,27 @@ pub(crate) fn prompt_len(daemon: &Daemon, session: u64) -> u32 {
         .unwrap_or(0)
 }
 
-pub(crate) fn next_id() -> String {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static N: AtomicU64 = AtomicU64::new(1);
-    format!("chatcmpl-superfluid-{}", N.fetch_add(1, Ordering::Relaxed))
+/// A fresh `chatcmpl-` id: 96 random bits, so no reply repeats the id of another, from this run
+/// of the server or an earlier one.
+pub(crate) fn new_chat_id() -> Result<String, DaemonError> {
+    let mut buf = [0u8; 12];
+    crate::sys::random(&mut buf).map_err(DaemonError::Io)?;
+    Ok(format!("chatcmpl-{}", buf.iter().map(|b| format!("{b:02x}")).collect::<String>()))
 }
 
-/// Numbers a streamed generation, so a call its fragmenter opens before any of its text is
-/// committed (and so before it has an event id) still gets an id unique to this process.
-pub(crate) fn next_call_gen() -> u64 {
+/// The id of tool call `n` of the reply `reply_id`, its calls counted from 0 in the order the
+/// reply gives them. Each request runs in a session of its own, and so does each choice of a
+/// reply, with its events numbered from the same start: an id made of an event's number comes
+/// back on the next turn of a conversation, and a client that tells tool calls apart by id
+/// drops or merges the later call. The reply's random part keeps the id to this one call. The
+/// count is known when a streamed call opens, before any event of it is committed, so a stream
+/// and a whole reply name their calls alike.
+pub(crate) fn tool_call_id(reply_id: &str, n: usize) -> String {
+    format!("call_{}_{n}", reply_id.trim_start_matches("chatcmpl-"))
+}
+
+/// Numbers the text completions and the reranks of this run of the server, for their ids.
+pub(crate) fn next_reply_no() -> u64 {
     use std::sync::atomic::{AtomicU64, Ordering};
     static N: AtomicU64 = AtomicU64::new(1);
     N.fetch_add(1, Ordering::Relaxed)
@@ -2118,6 +2148,51 @@ pub(crate) fn unix_now() -> u64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod reply_id_tests {
+    use super::*;
+
+    #[test]
+    fn chat_ids_do_not_repeat() {
+        let ids: std::collections::HashSet<String> = (0..64).map(|_| new_chat_id().unwrap()).collect();
+        assert_eq!(ids.len(), 64);
+        for id in &ids {
+            let hex = id.strip_prefix("chatcmpl-").unwrap_or_else(|| panic!("no chatcmpl- prefix: {id}"));
+            assert!(hex.len() == 24 && hex.bytes().all(|b| b.is_ascii_hexdigit()), "{id}");
+        }
+    }
+
+    #[test]
+    fn the_same_call_of_two_replies_gets_two_ids() {
+        let (first, second) = (new_chat_id().unwrap(), new_chat_id().unwrap());
+        let (a, b) = (tool_call_id(&first, 0), tool_call_id(&second, 0));
+        assert_ne!(a, b, "call 0 of two replies");
+        assert_ne!(a, tool_call_id(&first, 1), "two calls of one reply");
+        for id in [&a, &b] {
+            let rest = id.strip_prefix("call_").unwrap_or_else(|| panic!("no call_ prefix: {id}"));
+            assert!(rest.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_'), "{id}");
+        }
+    }
+
+    #[test]
+    fn a_whole_replys_choices_name_their_calls_on_from_one_another() {
+        let call = |event_id| (event_id, "f".to_string(), "{}".to_string());
+        let c = Collected {
+            content: String::new(),
+            reasoning: String::new(),
+            tool_calls: vec![call(7), call(9)],
+            unparsed_tool: String::new(),
+            broken_calls: Vec::new(),
+        };
+        let reply = new_chat_id().unwrap();
+        let ids = |calls_before| -> Vec<String> {
+            message(&c, &ToolChoice::Auto, &reply, calls_before).tools.into_iter().filter_map(|t| t.id).collect()
+        };
+        assert_eq!(ids(0), [tool_call_id(&reply, 0), tool_call_id(&reply, 1)]);
+        assert_eq!(ids(2), [tool_call_id(&reply, 2), tool_call_id(&reply, 3)]);
+    }
 }
 
 #[cfg(test)]
@@ -2171,6 +2246,28 @@ mod access_log_rate_tests {
             "-"
         );
         assert_eq!(fim_log_cached(&c(false)), 0);
+    }
+
+    #[test]
+    fn a_reply_carries_the_timings_its_log_line_shows() {
+        let mut d = DecodeSpan::default();
+        d.add_measured((50, 0.8));
+        let t = timings_of(100, 40, Some(Duration::from_millis(200)), &d);
+        assert_eq!(t.prompt_n, 60, "cached tokens were not prefilled");
+        assert_eq!(t.prompt_ms, 200.0);
+        let (n, ms) = t.predicted.expect("a timed decode");
+        assert_eq!(n, 50);
+        assert!((ms - 800.0).abs() < 1e-6);
+        assert_eq!(decode_rate(50, Some(Duration::from_millis(800))), "62.5", "the log line's rate");
+
+        // What the log shows as "-" the reply leaves out: no decode, or one too fast to be one.
+        let mut first_tick = DecodeSpan::default();
+        first_tick.add_measured((0, 0.0));
+        assert_eq!(timings_of(10, 0, None, &first_tick).predicted, None);
+        let mut burst = DecodeSpan::default();
+        burst.add_measured((400, 0.01));
+        assert_eq!(timings_of(10, 0, None, &burst).predicted, None);
+        assert_eq!(timings_of(10, 0, None, &burst).prompt_ms, 0.0, "no first token, no prompt time");
     }
 
     #[test]
@@ -2436,10 +2533,7 @@ pub(crate) async fn completions(
     let max_tokens = policy
         .limits
         .resolve(req.max_tokens, || daemon.tokenize(&req.prompt).len() as u32);
-    let id = format!(
-        "cmpl-superfluid-{}",
-        next_id().rsplit('-').next().unwrap_or("0")
-    );
+    let id = format!("cmpl-superfluid-{}", next_reply_no());
     let created = unix_now();
     let model_defaults = {
         let d = daemon.clone();
@@ -2474,7 +2568,7 @@ pub(crate) async fn completions(
     let echo_offset = if req.echo { req.prompt.len() } else { 0 };
 
     if req.stream {
-        let body = completion_stream(daemon, req, max_tokens, params, extras, qos, hold).await?;
+        let body = completion_stream(daemon, model_name.clone(), req, max_tokens, params, extras, qos, hold).await?;
         return Ok(Generation {
             kind: Kind::Completion,
             id,
@@ -2526,7 +2620,7 @@ pub(crate) async fn completions(
         decode.finish();
         decode.add_measured(out.decode);
         let c = collect(&out.events);
-        let usage = usage(&daemon, session, out.tokens_generated, out.warm_prefix);
+        let mut usage = usage(&daemon, session, out.tokens_generated, out.warm_prefix);
         let mut generated = String::new();
         generated.push_str(&c.content);
         generated.push_str(&c.reasoning);
@@ -2537,7 +2631,7 @@ pub(crate) async fn completions(
         } else {
             finish_reason(out.finish, out.tokens_generated, max_tokens, false)
         };
-        access_log(
+        usage.timings = Some(access_log(
             "POST /v1/completions",
             &model_log,
             usage.prompt.unwrap_or(0),
@@ -2549,7 +2643,7 @@ pub(crate) async fn completions(
                 decode,
             },
             finish,
-        );
+        ));
         let mut text = String::new();
         if req.echo {
             text.push_str(&req.prompt);
@@ -2575,6 +2669,7 @@ pub(crate) async fn completions(
 #[allow(clippy::too_many_arguments)]
 async fn completion_stream(
     daemon: Arc<Daemon>,
+    model_log: String,
     req: CompletionRequest,
     max_tokens: u32,
     params: GenParams,
@@ -2583,6 +2678,7 @@ async fn completion_stream(
     hold: Option<crate::keypolicy::ClientKey>,
 ) -> Result<Body, RunError> {
     let want_logprobs = req.logprobs.is_some();
+    let t0 = std::time::Instant::now();
     let admitted_daemon = Arc::clone(&daemon);
     let (req, session) = blocking(qos, hold.clone(), move || {
         let session = admitted_daemon.create(None, params)?;
@@ -2609,6 +2705,9 @@ async fn completion_stream(
         // prefix of the committed text and is flushed whole before the generation ends, so the
         // commits then carry nothing to send. Logprobs pair with the committed spans.
         let delta_mode = !want_logprobs;
+        // Stamped as tokens land, for the time to the first one; the decode is the scheduler's.
+        let decode = std::cell::RefCell::new(DecodeSpan::default());
+        let committed = std::cell::Cell::new(0u64);
         let cancels = daemon.cancel_registry();
         let dead = std::cell::Cell::new(false);
         // Stop strings: text goes out up to the first one (generation then stops), holding back
@@ -2658,7 +2757,10 @@ async fn completion_stream(
                 offset = req.prompt.len();
                 send(Frame::text(&req.prompt, None, None))?;
             }
-            let mut on_delta = |ch: u32, text: &str, _produced: u32, _closes: bool| {
+            let mut on_delta = |ch: u32, text: &str, produced: u32, _closes: bool| {
+                if !text.is_empty() {
+                    decode.borrow_mut().stamp(produced as u64);
+                }
                 if text.is_empty() || ch == channel::TOOL_CALL || dead.get() {
                     return;
                 }
@@ -2678,6 +2780,10 @@ async fn completion_stream(
                     ..
                 } = &ev.body
                 {
+                    if !span.is_empty() {
+                        committed.set(committed.get() + span.len() as u64);
+                        decode.borrow_mut().stamp(committed.get());
+                    }
                     let these: Vec<crate::scheduler::TokenLogprob> = if want_logprobs {
                         let mut q = lp_q.borrow_mut();
                         (0..span.len()).filter_map(|_| q.pop_front()).collect()
@@ -2708,6 +2814,10 @@ async fn completion_stream(
             if dead.get() {
                 return Err(DaemonError::Protocol("generation consumer gone"));
             }
+            let mut decode = *decode.borrow();
+            let first_tok = decode.first_token();
+            decode.finish();
+            decode.add_measured(out.decode);
             let st = stop_text.borrow();
             let stopped = st.stopped;
             // A held-back tail no stop string completed.
@@ -2721,12 +2831,21 @@ async fn completion_stream(
                 finish_reason(out.finish, out.tokens_generated, max_tokens, false)
             };
             let mut terminal = Frame::text("", None, Some(fin));
-            terminal.usage = Some(usage(
-                &daemon,
-                session,
-                out.tokens_generated,
+            let mut u = usage(&daemon, session, out.tokens_generated, out.warm_prefix);
+            u.timings = Some(access_log(
+                "POST /v1/completions (stream)",
+                &model_log,
+                u.prompt.unwrap_or(0),
                 out.warm_prefix,
+                out.tokens_generated as u64,
+                GenTiming {
+                    t0,
+                    first: first_tok,
+                    decode,
+                },
+                fin,
             ));
+            terminal.usage = Some(u);
             send(terminal)
         };
         run()
@@ -2743,11 +2862,11 @@ pub(crate) async fn chat(
 ) -> Result<Generation, RunError> {
     let qos = policy.qos;
     let explicit_max = req.max_completion_tokens.or(req.max_tokens);
-    let id = next_id();
+    let id = new_chat_id()?;
     let created = unix_now();
 
     if req.stream {
-        let body = chat_stream(daemon, model_name.clone(), req, policy, explicit_max, hold).await?;
+        let body = chat_stream(daemon, model_name.clone(), req, policy, explicit_max, hold, id.clone()).await?;
         return Ok(Generation {
             kind: Kind::Chat,
             id,
@@ -2762,6 +2881,7 @@ pub(crate) async fn chat(
     let route = req.route();
     let stops = req.stop.list();
     let model_log = model_name.clone();
+    let reply_id = id.clone();
     let out = blocking(qos, hold, move || {
         let mut hooks = hooks;
         let t0 = std::time::Instant::now();
@@ -2799,7 +2919,7 @@ pub(crate) async fn chat(
             sampling: op,
             qos,
         } = policy;
-        let mut choices = Vec::with_capacity(n as usize);
+        let mut choices: Vec<Choice> = Vec::with_capacity(n as usize);
         let mut completion_tokens = 0u64;
         let mut prompt_tokens = 0u64;
         let mut warm = 0u64;
@@ -2878,16 +2998,18 @@ pub(crate) async fn chat(
                     !c.tool_calls.is_empty() && choice != ToolChoice::None,
                 )
             };
+            // The choices' calls are counted on from one another, so no two share an id.
+            let calls_before: usize = choices.iter().map(|c| c.message.tools.len()).sum();
             choices.push(Choice {
                 index: i,
-                message: message(&c, &choice),
+                message: message(&c, &choice, &reply_id, calls_before),
                 finish: Some(finish),
                 logprobs: want_logprobs.then(|| decode_logprobs(&daemon, &out.logprobs, 0)),
                 ..Choice::default()
             });
             last_finish = finish;
         }
-        access_log(
+        let timings = access_log(
             route,
             &model_log,
             prompt_tokens,
@@ -2900,17 +3022,15 @@ pub(crate) async fn chat(
             },
             last_finish,
         );
-        Ok::<_, DaemonError>((choices, prompt_tokens, completion_tokens, warm, spec, last_session))
+        Ok::<_, DaemonError>((choices, prompt_tokens, completion_tokens, warm, spec, last_session, timings))
     })
     .await;
-    let (choices, prompt_tokens, completion_tokens, warm, spec, session) = out?;
+    let (choices, prompt_tokens, completion_tokens, warm, spec, session, timings) = out?;
     let frame = Frame {
         choices,
-        usage: Some(Usage::complete(
-            prompt_tokens,
-            completion_tokens,
-            Some(warm.min(prompt_tokens)),
-        )),
+        usage: Some(
+            Usage::complete(prompt_tokens, completion_tokens, Some(warm.min(prompt_tokens))).with_timings(timings),
+        ),
         spec: (spec.0 > 0).then_some(spec),
         session,
         ..Frame::default()
@@ -2932,6 +3052,7 @@ async fn chat_stream(
     policy: RequestPolicy,
     explicit_max: Option<u32>,
     hold: Option<crate::keypolicy::ClientKey>,
+    reply_id: String,
 ) -> Result<Body, RunError> {
     let RequestPolicy {
         limits,
@@ -2983,7 +3104,6 @@ async fn chat_stream(
                     daemon.tool_fragment_mode()
                 })
                 .with_schemas(tool_schemas.clone());
-            let gen_no = next_call_gen();
             let handles = RequestHandles::new(
                 &daemon,
                 grammar_handle_for(&daemon, &req, &choice)?,
@@ -3038,19 +3158,12 @@ async fn chat_stream(
                 settled_ahead: 0,
             }));
             // Tool-call text reaches the fragmenter from the lane's partial emits while deltas
-            // are on, and from each commit otherwise. A call opened by a commit is named after
-            // the committing event; one opened before any commit is numbered within this
-            // generation.
-            let tool_text = |s: &mut StreamText,
-                             text: &str,
-                             event_id: Option<u64>|
-             -> Result<(), DaemonError> {
+            // are on, and from each commit otherwise. Either way a call is named by its index
+            // in the reply, which is known as it opens.
+            let tool_text = |s: &mut StreamText, text: &str| -> Result<(), DaemonError> {
                 for d in s.frag.feed(text) {
                     if d.opening {
-                        s.open_call_id = match event_id {
-                            Some(id) => format!("call_{id}"),
-                            None => format!("call_{gen_no}_{}", s.tool_index),
-                        };
+                        s.open_call_id = tool_call_id(&reply_id, s.tool_index);
                     }
                     send(Frame::chat(Message::tool(&d, s.tool_index, &s.open_call_id), None))?;
                 }
@@ -3090,7 +3203,7 @@ async fn chat_stream(
                 } else {
                     // Never streamed (a wire that is not fragmented, or text that did not open as
                     // a call): sent whole now, as its commit would have.
-                    let id = format!("call_{gen_no}_{}", s.tool_index);
+                    let id = tool_call_id(&reply_id, s.tool_index);
                     match parsed {
                         Some((name, arguments)) if choice != ToolChoice::None => {
                             send(Frame::chat(Message::complete_tool(s.tool_index, id, name, arguments), None))?;
@@ -3176,7 +3289,7 @@ async fn chat_stream(
                 }
                 s.decode.stamp(produced as u64);
                 let r = if ch == channel::TOOL_CALL {
-                    tool_text(&mut s, text, None)
+                    tool_text(&mut s, text)
                         .and_then(|()| if closes { close_call(&mut s) } else { Ok(()) })
                 } else if ch == channel::REASONING {
                     let mut ck = Frame::chat(Message::reasoning(text), None);
@@ -3223,7 +3336,7 @@ async fn chat_stream(
                         };
                         if *ch == channel::TOOL_CALL {
                             if !delta_mode {
-                                tool_text(&mut s, text, Some(ev.event_id))?;
+                                tool_text(&mut s, text)?;
                             }
                             return Ok(());
                         }
@@ -3257,7 +3370,7 @@ async fn chat_stream(
                             if let Some((name, arguments)) = daemon.named_tool_call(raw) {
                                 let delta = Message::complete_tool(
                                     s.tool_index,
-                                    format!("call_{}", ev.event_id),
+                                    tool_call_id(&reply_id, s.tool_index),
                                     name,
                                     arguments,
                                 );
@@ -3308,7 +3421,7 @@ async fn chat_stream(
                         }
                         let delta = Message::complete_tool(
                             s.tool_index,
-                            format!("call_{}", ev.event_id),
+                            tool_call_id(&reply_id, s.tool_index),
                             name.clone(),
                             arguments.clone(),
                         );
@@ -3360,11 +3473,11 @@ async fn chat_stream(
                 c.content = content_acc.clone();
                 promote_forced_tool_call(&daemon, &mut c, session, tool_schemas.as_deref());
                 if tool_index > 0 {
-                } else if let Some((id, name, args)) = c.tool_calls.first() {
+                } else if let Some((_, name, args)) = c.tool_calls.first() {
                     send(Frame::chat(
                         Message::complete_tool(
                             tool_index,
-                            format!("call_{id}"),
+                            tool_call_id(&reply_id, tool_index),
                             name.clone(),
                             args.clone(),
                         ),
@@ -3396,7 +3509,7 @@ async fn chat_stream(
                 out.tokens_generated,
                 out.warm_prefix,
             ));
-            access_log(
+            let timings = access_log(
                 &format!("{} (stream)", req.route()),
                 &model_name,
                 terminal.usage.as_ref().and_then(|u| u.prompt).unwrap_or(0),
@@ -3409,6 +3522,9 @@ async fn chat_stream(
                 },
                 fin,
             );
+            if let Some(u) = terminal.usage.as_mut() {
+                u.timings = Some(timings);
+            }
             terminal.warm = Some(out.warm_prefix);
             terminal.spec = (out.spec.0 > 0).then_some(out.spec);
             terminal.session = Some(session);
@@ -3481,10 +3597,7 @@ pub(crate) async fn fim_completions(
         params,
         extras,
     };
-    let id = format!(
-        "cmpl-superfluid-{}",
-        next_id().rsplit('-').next().unwrap_or("0")
-    );
+    let id = format!("cmpl-superfluid-{}", next_reply_no());
     let created = unix_now();
     let served_by = daemon
         .fim_satellite_name()
@@ -3535,7 +3648,7 @@ pub(crate) async fn fim_completions(
                     let fin = fin_of(&c);
                     let first = decode.first_token();
                     decode.finish();
-                    access_log(
+                    let timings = access_log(
                         "POST /v1/completions (fim)",
                         &log_model,
                         c.prompt_tokens as u64,
@@ -3546,11 +3659,9 @@ pub(crate) async fn fim_completions(
                     );
                     let mut last = Frame::text("", None, Some(fin));
                     last.fim = Some(ext(&c));
-                    last.usage = Some(Usage::complete(
-                        c.prompt_tokens as u64,
-                        c.tokens.len() as u64,
-                        None,
-                    ));
+                    last.usage = Some(
+                        Usage::complete(c.prompt_tokens as u64, c.tokens.len() as u64, None).with_timings(timings),
+                    );
                     let _ = tx.blocking_send(Ok(last));
                 }
                 Err(e) => {
@@ -3581,7 +3692,7 @@ pub(crate) async fn fim_completions(
         })?;
         let first = decode.first_token();
         decode.finish();
-        access_log(
+        let timings = access_log(
             "POST /v1/completions (fim)",
             &log_model,
             c.prompt_tokens as u64,
@@ -3590,16 +3701,12 @@ pub(crate) async fn fim_completions(
             GenTiming { t0, first, decode },
             fin_of(&c),
         );
-        Ok::<_, DaemonError>(c)
+        Ok::<_, DaemonError>((c, timings))
     })
     .await;
-    let c = out.map_err(|e| RunError::Worker(e.to_string()))??;
+    let (c, timings) = out.map_err(|e| RunError::Worker(e.to_string()))??;
     let mut frame = Frame::text(&c.text, None, Some(fin_of(&c)));
-    frame.usage = Some(Usage::complete(
-        c.prompt_tokens as u64,
-        c.tokens.len() as u64,
-        None,
-    ));
+    frame.usage = Some(Usage::complete(c.prompt_tokens as u64, c.tokens.len() as u64, None).with_timings(timings));
     frame.fim = Some(ext(&c));
     Ok(Generation {
         kind: Kind::Completion,
@@ -3615,6 +3722,7 @@ pub(crate) fn chat_once(
     daemon: &Daemon,
     req: &ChatRequest,
     policy: RequestPolicy,
+    reply_id: &str,
 ) -> Result<Frame, DaemonError> {
     let RequestPolicy {
         limits,
@@ -3695,7 +3803,7 @@ pub(crate) fn chat_once(
     };
     Ok(Frame {
         choices: vec![Choice {
-            message: message(&c, &choice),
+            message: message(&c, &choice, reply_id, 0),
             finish: Some(finish),
             logprobs: want_logprobs.then(|| decode_logprobs(daemon, &out.logprobs, 0)),
             ..Choice::default()

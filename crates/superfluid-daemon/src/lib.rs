@@ -13,6 +13,8 @@ mod exec;
 pub mod completion_bucket;
 pub mod files;
 pub mod harmony;
+pub mod inkling;
+pub mod qwen4;
 pub mod keypolicy;
 pub mod launch;
 pub mod batches;
@@ -59,6 +61,8 @@ pub mod runtimes;
 pub mod runtimes_report;
 pub mod versions;
 pub mod selfupdate;
+pub mod autoupdate;
+pub mod runtime_updates;
 pub mod linked;
 pub mod dylib_tokenizer;
 pub mod engine_flags;
@@ -753,6 +757,10 @@ pub struct DaemonOptions {
     pub tick_target_ms: u32,
     pub runtime_id: Option<&'static str>,
     pub prefill_budget: u32,
+    /// Whether the operator named `prefill_budget` (`--prefill-budget`). A named budget bounds every tick; left at
+    /// its default, a prompt with nothing running beside it may take one whole engine chunk a tick on an engine that
+    /// prefills more than the budget in one forward (`limits.prefill_chunk`).
+    pub prefill_budget_given: bool,
     pub agent_starvation_ticks: u32,
     pub pressure_source: pressure::PressureConfig,
     pub completion_deadline_ms: u64,
@@ -783,6 +791,7 @@ impl Default for DaemonOptions {
             tick_target_ms: 0,
             runtime_id: None,
             prefill_budget: scheduler::PREFILL_BUDGET,
+            prefill_budget_given: false,
             agent_starvation_ticks: 8,
             pressure_source: pressure::PressureConfig::None,
             tool_lease_ms: 0,
@@ -2845,8 +2854,12 @@ impl Daemon {
         Ok(ev)
     }
 
-    pub fn response_format_tag(&self, json_schema: &str) -> Option<String> {
-        self.codec().response_format_tag(json_schema)
+    pub fn response_format_tag(
+        &self,
+        json_schema: &str,
+        kwargs: &serde_json::Map<String, serde_json::Value>,
+    ) -> Option<String> {
+        self.codec().response_format_tag_for(json_schema, kwargs)
     }
 
     pub fn tool_structural_tag(&self, tool_jsons: &[String], at_least_one: bool) -> Option<String> {

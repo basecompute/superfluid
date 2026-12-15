@@ -43,5 +43,6 @@ A `json_schema` that names no schema is a 400: a missing `json_schema` object, o
 - A constraint the client asked for is a contract: a schema that cannot be compiled is a 400 (`response_format grammar did not compile on this engine ...`), never served unconstrained.
 - Declared tools win over `response_format`: unless `tool_choice` is `none`, a request with tools is constrained to the tool-call format and `response_format` is not applied. See [Tool calling](tool_calling.md).
 - On gpt-oss (Harmony), the schema is applied inside the `final` channel, so the model can still reason first.
+- On Qwen4 with reasoning on, the schema is applied after `</think>`, so the model reasons first; with `reasoning_effort: "off"` it binds from the first token.
 - A constrained lane is sampled on the host and never speculates.
 - The grammar mask is applied before `logit_bias` and penalties. See [Sampling](sampling.md).

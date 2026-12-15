@@ -63,7 +63,7 @@ pub const SERVE: &[Group] = &[
             f("--max-batch", Some("<N>"), "8", "Concurrent decode lanes."),
             f("--max-tokens", Some("<N>"), "fill the context", "The generation cap for requests that set none."),
             f("--kv-bits", Some("<0|4|8|16|84>"), "0 (auto)", "KV cache precision, on runtimes that take it (basert)."),
-            f("--dialect", Some("<auto|chatml|atem|template|raw>"), "auto", "The chat codec."),
+            f("--dialect", Some("<auto|chatml|qwen4|atem|template|raw>"), "auto", "The chat codec."),
             f("--tool-call-parser", Some("<auto|json|atem|gemma|harmony|glm>"), "auto", "Override the tool-call format the dialect speaks."),
             f("--temperature", Some("<F>"), "model's", "Default temperature (0..2) for requests that set none."),
             f("--top-p", Some("<F>"), "model's", "Default nucleus truncation (0..1)."),
@@ -97,7 +97,7 @@ pub const SERVE: &[Group] = &[
         flags: &[
             f("--tick-decode-budget", Some("<N>"), "max-batch x 32", "Decode tokens granted per tick across all lanes."),
             f("--tick-target-ms", Some("<N>"), "2000", "The tick length decode grants and adaptive prefill are sized towards."),
-            f("--prefill-budget", Some("<N>"), "4096", "Prompt tokens prefilled per tick (64..4096); 0 adapts it to the tick target."),
+            f("--prefill-budget", Some("<N>"), "4096", "Prompt tokens prefilled per tick (64..4096); 0 adapts it to the tick target. Not given, a prompt running alone may take one whole engine chunk."),
             f("--starvation-ticks", Some("<N>"), "8", "Serve an agent lane first after this many ticks without a slice."),
             f("--class-lanes", Some("<class>=N[,...]"), "uncapped", "Concurrent-lane cap per QoS class."),
             f("--http-default-qos", Some("<class>"), "agent", "QoS class for HTTP requests that name none (interactive, completion, agent, background)."),
@@ -126,6 +126,7 @@ pub const SERVE: &[Group] = &[
             f("--spec-max-temperature", Some("<F>"), "none", "Cap a model-default temperature on a speculating model."),
             f("--dspark-confidence", Some("<F>"), "engine's", "The DSpark drafter's confidence threshold."),
             f("--spec-bitexact", None, "off", "Make speculated and plain decoding bit-exact. --no-spec-bitexact turns it off."),
+            f("--spec-deterministic", None, "engine's", "Keep the fixed, repeatable rounds the engine pins a strategy to (a DFlash 2 drafter on Qwen4). --no-spec-deterministic gives the adaptive depth and the speed gates back."),
         ],
     },
     Group {
@@ -181,6 +182,7 @@ const SERVE_ALIASES: &[(&str, Option<&str>)] = &[
     ("--no-spec-adaptive", None),
     ("--no-spec-throughput-gate", None),
     ("--no-spec-bitexact", None),
+    ("--no-spec-deterministic", None),
     ("--no-tui", None),
     ("-v", None),
     ("--help", None),
@@ -299,6 +301,7 @@ Commands:
 Options:
   -h, --help           Show help
   -V, --version        Show the version
+  --no-update          Make no automatic update for this run (any command; see `superfluid self --help`)
 
 Get started:
   superfluid serve unsloth/Qwen3.8-27B-GGUF:UD-Q4_K_M     # llama.cpp; installed and pulled on first run

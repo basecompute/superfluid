@@ -201,7 +201,7 @@ impl LaneGrammar {
 }
 
 pub fn structural_to_lark(tag: &Value, specials: &[(String, u32)], eos: &[u32]) -> Result<String, Status> {
-    let mut t = Translator { specials, eos, ends: Vec::new(), rules: Vec::new() };
+    let mut t = Translator { specials, eos, ends: Vec::new(), tails: Vec::new(), rules: Vec::new() };
     let format = match tag.get("type").and_then(Value::as_str) {
         Some("structural_tag") => tag.get("format").ok_or(Status::RejectBadStruct)?,
         _ => tag,
@@ -217,6 +217,20 @@ pub fn structural_to_lark(tag: &Value, specials: &[(String, u32)], eos: &[u32]) 
 const WS: &str = r"(/[ \t\r\n]{1,4}/)";
 
 const JSON_WHITESPACE: &str = r"[\x20\x0A\x0D\x09]{1,64}";
+
+const ANY_TEXT: &str = "/(?s:.*)/";
+
+/// What follows the place an `any_text` stands in. A terminal is matched as far as it goes, so
+/// free text can only be closed by something its pattern cannot take.
+#[derive(Clone)]
+enum Tail {
+    /// Nothing: the text runs to the end of the output.
+    Open,
+    /// A marker token, which no pattern matches, with its text where the vocabulary names it.
+    Marker(Option<String>),
+    /// Text, or an element the translator does not look into.
+    Text,
+}
 
 const ANNOTATIONS: [&str; 9] =
     ["title", "default", "description", "examples", "deprecated", "readOnly", "writeOnly", "$comment", "$schema"];
@@ -310,6 +324,7 @@ struct Translator<'a> {
     specials: &'a [(String, u32)],
     eos: &'a [u32],
     ends: Vec<u32>,
+    tails: Vec<Tail>,
     rules: Vec<(String, String)>,
 }
 
@@ -380,8 +395,55 @@ impl Translator<'_> {
         els.iter().map(|e| self.format(e)).collect()
     }
 
+    fn sequence(&mut self, v: &Value) -> Result<Vec<String>, Status> {
+        let els = v.get("elements").and_then(Value::as_array).ok_or(Status::RejectBadStruct)?;
+        let last = els.len().saturating_sub(1);
+        els.iter().enumerate().map(|(i, e)| if i == last { self.format(e) } else { self.before(Tail::Text, e) }).collect()
+    }
+
     fn content(&mut self, v: &Value) -> Result<String, Status> {
         self.format(v.get("content").ok_or(Status::RejectBadStruct)?)
+    }
+
+    fn repeated(&mut self, v: &Value) -> Result<String, Status> {
+        self.before(Tail::Text, v.get("content").ok_or(Status::RejectBadStruct)?)
+    }
+
+    fn before(&mut self, tail: Tail, v: &Value) -> Result<String, Status> {
+        self.tails.push(tail);
+        let out = self.format(v);
+        self.tails.pop();
+        out
+    }
+
+    fn tail(&self, end: &Value) -> Result<Tail, Status> {
+        let text_of = |id: u32| self.specials.iter().find(|(_, t)| *t == id).map(|(lit, _)| lit.clone());
+        if let Some(id) = self.token_of(end)? {
+            return Ok(Tail::Marker(text_of(id)));
+        }
+        let opens = end.as_str().and_then(|s| self.specials.iter().find(|(lit, _)| s.starts_with(lit.as_str())));
+        Ok(opens.map_or(Tail::Text, |(lit, _)| Tail::Marker(Some(lit.clone()))))
+    }
+
+    /// Free text where the translator stands. Before a marker token it runs to the token, and
+    /// never spells the marker out: read back as text, that would end the value early.
+    fn any_text(&mut self) -> Result<String, Status> {
+        match self.tails.last().cloned().unwrap_or(Tail::Open) {
+            Tail::Open | Tail::Marker(None) => Ok(ANY_TEXT.to_string()),
+            Tail::Marker(Some(marker)) => {
+                let spelled = serde_json::to_string(&marker).expect("a string serializes");
+                Ok(self.rule("TEXT", format!("{ANY_TEXT} & ~({ANY_TEXT} {spelled} {ANY_TEXT})")))
+            }
+            Tail::Text => Err(Status::Unsupported),
+        }
+    }
+
+    /// Free text that ends with the first `end`, a quoted literal: llguidance's lazy terminal,
+    /// the form in which text stops at a string instead of running through it.
+    fn text_through(&mut self, end: &str) -> String {
+        let name = format!("text_{}", self.rules.len());
+        self.rules.push((format!("{name}[suffix={end}]"), ANY_TEXT.to_string()));
+        name
     }
 
     fn tag(&mut self, v: &Value) -> Result<String, Status> {
@@ -389,8 +451,18 @@ impl Translator<'_> {
         let end_v = v.get("end").ok_or(Status::RejectBadStruct)?;
         let end = self.boundary(end_v)?;
         let end_token = self.token_of(end_v)?;
+        let content_v = v.get("content").ok_or(Status::RejectBadStruct)?;
+        let tail = self.tail(end_v)?;
+        if content_v.get("type").and_then(Value::as_str) == Some("any_text") && matches!(tail, Tail::Text) {
+            let marked = |s: &str| self.specials.iter().any(|(lit, _)| s.contains(lit.as_str()));
+            if !end_v.as_str().is_some_and(|s| !s.is_empty() && !marked(s)) {
+                return Err(Status::Unsupported);
+            }
+            let text = self.text_through(&end);
+            return Ok(self.rule("tag", format!("{begin} {text}")));
+        }
         self.ends.extend(end_token);
-        let content = self.content(v);
+        let content = self.before(tail, content_v);
         if end_token.is_some() {
             self.ends.pop();
         }
@@ -413,11 +485,12 @@ impl Translator<'_> {
                 let p = v.get("pattern").and_then(Value::as_str).ok_or(Status::RejectBadStruct)?;
                 format!("/{}/", p.replace('/', "\\/"))
             }
-            "sequence" => format!("({})", self.elements(v)?.join(" ")),
+            "sequence" => format!("({})", self.sequence(v)?.join(" ")),
             "or" => format!("({})", self.elements(v)?.join(" | ")),
             "optional" => format!("({})?", self.content(v)?),
-            "plus" => format!("({})+", self.content(v)?),
-            "star" => format!("({})*", self.content(v)?),
+            "plus" => format!("({})+", self.repeated(v)?),
+            "star" => format!("({})*", self.repeated(v)?),
+            "any_text" => self.any_text()?,
             "tag" => self.tag(v)?,
             "triggered_tags" => self.triggered(v)?,
             "token" => format!("<[{}]>", self.token_id(v.get("token").ok_or(Status::RejectBadStruct)?)?),
@@ -511,7 +584,7 @@ mod tests {
     #[test]
     fn text_between_markers_stays_text() {
         let sp = specials();
-        let t = Translator { specials: &sp, eos: &[], ends: Vec::new(), rules: Vec::new() };
+        let t = Translator { specials: &sp, eos: &[], ends: Vec::new(), tails: Vec::new(), rules: Vec::new() };
         assert_eq!(t.literal("<tool_call>\n{\"name\": \"f\""), r#"<[100]> "\n{\"name\": \"f\"""#);
         assert_eq!(t.literal("plain"), "\"plain\"");
         assert_eq!(t.literal(""), "\"\"");
@@ -567,6 +640,123 @@ mod tests {
             ]}}], "at_least_one": true});
         let lark = structural_to_lark(&tag, &specials(), &[7]).unwrap();
         assert!(lark.contains(r#"<[100]> "call:f{" ("city:" (/[^,}]*/ | "x/y")) "}" <[101]>"#), "{lark}");
+    }
+
+    const V: u32 = 256;
+    const V_END: u32 = 257;
+    const OTHER: u32 = 258;
+    const STOP: u32 = 259;
+
+    /// A token a byte, then the markers `<v>`, `</v>` and `<other>` and a stop token.
+    fn marked() -> Vocabulary {
+        let mut tokens: Vec<Vec<u8>> = (0..=255u8).map(|b| vec![b]).collect();
+        let mut specials = Vec::new();
+        for m in ["<v>", "</v>", "<other>", "<stop>"] {
+            specials.push((m.to_string(), tokens.len() as u32));
+            tokens.push([&[0xFF][..], m.as_bytes()].concat());
+        }
+        Vocabulary { tokens, specials, eos: vec![STOP] }
+    }
+
+    fn bytes(text: &str) -> Vec<u32> {
+        text.bytes().map(u32::from).collect()
+    }
+
+    /// `None` where the tag's grammar refuses one of `tokens`; otherwise whether the output may end after them.
+    fn walk(tag: &Value, tokens: &[u32]) -> Option<bool> {
+        let c = Compiler::new(marked()).unwrap();
+        let lark = structural_to_lark(tag, &c.specials, &c.eos).unwrap();
+        let mut m = Matcher::new(Ok(c.compile(TopLevelGrammar::from_lark(lark)).unwrap()));
+        for &t in tokens {
+            if !m.compute_mask_or_eos().unwrap().is_allowed(t) {
+                return None;
+            }
+            m.consume_token(t).unwrap();
+        }
+        Some(m.is_accepting().unwrap())
+    }
+
+    fn text_tag(begin: &str, end: Value) -> Value {
+        serde_json::json!({"type": "tag", "begin": begin, "content": {"type": "any_text"}, "end": end})
+    }
+
+    #[test]
+    fn free_text_before_a_marker_token_runs_to_it_and_never_spells_it() {
+        let v = marked();
+        let tag = text_tag("<v>", "</v>".into());
+        assert_eq!(
+            structural_to_lark(&tag, &v.specials, &v.eos).unwrap(),
+            "start: tag_1\nTEXT_0: /(?s:.*)/ & ~(/(?s:.*)/ \"</v>\" /(?s:.*)/)\ntag_1: <[256]> TEXT_0 <[257]>\n"
+        );
+        let by_id = text_tag("<v>", serde_json::json!({"type": "token", "token": V_END}));
+        assert!(structural_to_lark(&by_id, &v.specials, &v.eos).unwrap().contains("tag_1: <[256]> TEXT_0 <[257]>\n"));
+        let unnamed = text_tag("<v>", serde_json::json!({"type": "token", "token": 300}));
+        assert_eq!(
+            structural_to_lark(&unnamed, &v.specials, &v.eos).unwrap(),
+            "start: tag_0\ntag_0: <[256]> /(?s:.*)/ <[300]>\n",
+            "an end token the vocabulary gives no text has none to keep out"
+        );
+
+        let value = |text: &str, after: &[u32]| [&[V][..], &bytes(text), after].concat();
+        assert_eq!(walk(&tag, &value("a\n \"b\" </ <v caf\u{e9}", &[V_END])), Some(true), "any text, then the marker");
+        assert_eq!(walk(&tag, &value("", &[V_END])), Some(true), "no text at all");
+        assert_eq!(walk(&tag, &value("a", &[])), Some(false), "the text is open until the marker");
+        assert_eq!(walk(&tag, &value("a</v", &[V_END])), Some(true), "a byte short of the marker's text");
+        assert_eq!(walk(&tag, &value("a</v>", &[])), None, "the marker spelled in text");
+        assert_eq!(walk(&tag, &value("a", &[OTHER])), None, "another marker is not text");
+        assert_eq!(walk(&tag, &value("a", &[V])), None);
+        assert_eq!(walk(&tag, &value("a", &[STOP])), None, "nor is the stop token");
+        assert_eq!(walk(&tag, &value("a", &[V_END, u32::from(b'b')])), None, "nothing runs past the marker");
+        assert_eq!(walk(&tag, &value("a", &[V_END, V_END])), None);
+    }
+
+    #[test]
+    fn free_text_before_a_text_end_stops_at_its_first_occurrence() {
+        let v = marked();
+        let tag = serde_json::json!({"type": "sequence", "elements": [
+            text_tag("<p>\n", "\n</p>\n".into()), {"type": "const_string", "value": "!"}]});
+        assert_eq!(
+            structural_to_lark(&tag, &v.specials, &v.eos).unwrap(),
+            "start: (tag_1 \"!\")\ntext_0[suffix=\"\\n</p>\\n\"]: /(?s:.*)/\ntag_1: \"<p>\\n\" text_0\n",
+            "a lazy terminal that takes the end with it"
+        );
+        assert_eq!(walk(&tag, &bytes("<p>\na\n \"b\" </p \n</p caf\u{e9}\n</p>\n!")), Some(true));
+        assert_eq!(walk(&tag, &bytes("<p>\n\n</p>\n!")), Some(true), "no text at all");
+        assert_eq!(walk(&tag, &bytes("<p>\na\n</p>")), Some(false), "the text is open until its end is whole");
+        assert_eq!(walk(&tag, &bytes("<p>\na\n</p>\n")), Some(false), "and closed there: what follows the tag is due");
+        assert_eq!(walk(&tag, &bytes("<p>\na\n</p>\nb")), None, "nothing runs past the first end");
+        assert_eq!(walk(&tag, &bytes("<p>\na\n</p>\n\n</p>\n")), None);
+        assert_eq!(walk(&tag, &[bytes("<p>\na"), vec![OTHER]].concat()), None, "a marker is not text");
+        assert_eq!(walk(&tag, &[bytes("<p>\na"), vec![STOP]].concat()), None);
+    }
+
+    #[test]
+    fn free_text_is_taken_only_where_something_closes_it() {
+        let sp = specials();
+        let lark = |tag: Value| structural_to_lark(&tag, &sp, &[7]);
+        let any = || serde_json::json!({"type": "any_text"});
+        let then_x = serde_json::json!({"type": "sequence", "elements": [any(), {"type": "const_string", "value": "x"}]});
+        let framed = |content: Value, end: &str| serde_json::json!({"type": "tag", "begin": "<tool_call>", "content": content, "end": end});
+
+        assert_eq!(lark(any()).unwrap(), "start: /(?s:.*)/\n", "with nothing after it, text runs to the end of the output");
+        let body = serde_json::json!({"type": "sequence", "elements": [
+            {"type": "const_string", "value": "f"}, {"type": "optional", "content": any()}]});
+        assert!(
+            lark(framed(body.clone(), "</tool_call>")).unwrap().contains("tag_1: <[100]> (\"f\" (TEXT_0)?) <[101]>\n"),
+            "the last of a tag's content is closed by the tag's end"
+        );
+
+        let refused = [
+            ("text follows it", then_x.clone()),
+            ("text follows it inside a tag", framed(then_x, "</tool_call>")),
+            ("it repeats", framed(serde_json::json!({"type": "star", "content": any()}), "</tool_call>")),
+            ("the end opens with text and goes on to a marker", framed(any(), "\n</tool_call>")),
+            ("the end is text and the content more than the free text", framed(body, "</call>")),
+            ("the end is empty", framed(any(), "")),
+        ];
+        for (why, tag) in refused {
+            assert_eq!(lark(tag).unwrap_err(), Status::Unsupported, "{why}");
+        }
     }
 
     fn strict(v: Value) -> Value {

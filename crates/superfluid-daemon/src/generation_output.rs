@@ -155,6 +155,21 @@ pub(crate) struct Usage {
     pub completion: u64,
     pub total: Option<u64>,
     pub cached: Option<u64>,
+    /// How long the generation took, as the access log times it.
+    pub timings: Option<Timings>,
+}
+
+/// A generation's own timing, the figures of its access-log line: the prompt tokens it
+/// prefilled (the cached ones are not) in the time to its first token, and the tokens it
+/// decoded in the time the scheduler measured for them. A client times the stream it reads,
+/// which says little when most of a reply arrives at once (a tool call sent whole) or over a
+/// slow link.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct Timings {
+    pub prompt_n: u64,
+    pub prompt_ms: f64,
+    /// `None` when there was no decode to time: a reply that ended in its first tick.
+    pub predicted: Option<(u64, f64)>,
 }
 
 impl Usage {
@@ -164,7 +179,13 @@ impl Usage {
             completion,
             total: Some(prompt + completion),
             cached,
+            timings: None,
         }
+    }
+
+    pub fn with_timings(mut self, timings: Timings) -> Self {
+        self.timings = Some(timings);
+        self
     }
 
     pub fn partial(completion: u32) -> Self {
@@ -228,12 +249,17 @@ pub(crate) fn usage(daemon: &Daemon, session: u64, completion: u32, warm: u64) -
         completion: completion as u64,
         total: Some(total),
         cached: Some(warm.min(prompt)),
+        timings: None,
     }
 }
 
+/// The message of one choice of the reply `reply_id`. Its tool calls are named on from
+/// `calls_before`, the number of calls in the choices before it.
 pub(crate) fn message(
     c: &crate::inference::Collected,
     choice: &crate::inference::ToolChoice,
+    reply_id: &str,
+    calls_before: usize,
 ) -> Message {
     let mut content = c.content.clone();
     content.push_str(&c.unparsed_tool);
@@ -259,9 +285,9 @@ pub(crate) fn message(
             calls
                 .into_iter()
                 .enumerate()
-                .map(|(index, (id, name, args))| ToolDelta {
+                .map(|(index, (_, name, args))| ToolDelta {
                     index,
-                    id: Some(format!("call_{id}")),
+                    id: Some(crate::inference::tool_call_id(reply_id, calls_before + index)),
                     name: Some(name.clone()),
                     arguments: args.clone(),
                 })

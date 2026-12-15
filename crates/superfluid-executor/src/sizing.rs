@@ -123,6 +123,35 @@ pub fn fitted_cells(desired: u64, one_sequence: u64, cost: ContextCost, free_byt
     desired.min(share).max(one_sequence.min(desired)).min(most)
 }
 
+/// The cells of a pool fitted again, once its context is made and the device
+/// says what it took: `made`, as `(cells, bytes)`. Two small contexts price a
+/// cell where they were measured, and a pool is a hundred times their size.
+/// What a runtime reserves need not grow by one figure all the way there:
+/// llama.cpp reserves for the costliest of several batch shapes, and which
+/// one that is changes with the size of the context. So a pool can take more
+/// than it was priced at, and what it took is the last word on it.
+///
+/// `None` where the context took no more than its price. Otherwise the pool
+/// fitted by the cost that context showed (the same whatever its size, the
+/// rest by the cell) and that cost. The refit is never more cells than were
+/// made: where a cell costs more the larger the context, as above, the
+/// smaller pool takes no more than it is priced at here.
+pub fn refitted_cells(
+    desired: u64,
+    one_sequence: u64,
+    priced: ContextCost,
+    made: (u64, u64),
+    free_bytes: u64,
+    headroom_bytes: u64,
+) -> Option<(u64, ContextCost)> {
+    let (cells, took) = made;
+    if cells == 0 || took <= priced.bytes(cells) {
+        return None;
+    }
+    let shown = ContextCost { bytes_per_cell: took.saturating_sub(priced.fixed_bytes).div_ceil(cells), ..priced };
+    Some((fitted_cells(desired, one_sequence, shown, free_bytes, headroom_bytes).min(cells), shown))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -262,6 +291,58 @@ mod tests {
         assert!(cells >= one && cells < by_kv, "{cells}");
         let share = (POOL_SHARE_OF_FREE * free as f64) as u64;
         assert!(cost.bytes(cells) <= share && cost.bytes(cells + 1) > share, "the context is the pool's share of what is free");
+    }
+
+    /// The same model and shape on llama.cpp b13042, which reserves no room to
+    /// gather rows into for a batch that gives each of its 32 ids under twenty
+    /// tokens, and a single sequence's worth for one that gives one id them
+    /// all. A context is reserved the larger of the two, as an M5 Pro measured
+    /// it: 115,840 bytes a cell to some 22,600 cells, and 119,952 past them.
+    fn took_on_b13042(cells: u64) -> u64 {
+        (313_622_848 + cells * 115_840).max(220_631_360 + cells * 119_952)
+    }
+
+    #[test]
+    fn a_pool_that_took_more_than_two_small_contexts_said_is_fitted_by_what_it_took() {
+        let (free, headroom) = (39_800_000_000u64, 2_135_000_000u64);
+        let (desired, one) = (8 * 40_960u64, 40_960u64);
+        let share = (POOL_SHARE_OF_FREE * free as f64) as u64;
+        let priced = ContextCost::from_trials((2048, took_on_b13042(2048)), (4096, took_on_b13042(4096))).unwrap();
+        assert_eq!(priced.bytes_per_cell, 115_840, "what a cell costs in a small context");
+        // llama.cpp makes a context of whole 256-cell steps.
+        let made = fitted_cells(desired, one, priced, free, headroom).next_multiple_of(256);
+        let over = took_on_b13042(made) - share;
+        assert!(over > 700 << 20, "priced on the small ones, the pool's context is {over} bytes past its share");
+
+        let (cells, shown) = refitted_cells(desired, one, priced, (made, took_on_b13042(made)), free, headroom).unwrap();
+        assert!(cells < made && cells > one, "{cells}");
+        assert!(shown.bytes_per_cell > priced.bytes_per_cell && shown.fixed_bytes == priced.fixed_bytes);
+        let rounded = shown.bytes(made) - took_on_b13042(made);
+        assert!(shown.bytes(made) >= took_on_b13042(made) && rounded < made, "priced through what was made, rounded up by the cell");
+        assert!(took_on_b13042(cells) <= share, "the refitted pool's context is within its share: {}", took_on_b13042(cells));
+        assert!(share - took_on_b13042(cells) < 64 << 20, "and gives up little of it");
+    }
+
+    #[test]
+    fn a_pool_that_took_what_it_was_priced_at_is_left_as_made() {
+        let (free, headroom) = (39_800_000_000u64, 2_135_000_000u64);
+        let (desired, one) = (8 * 40_960u64, 40_960u64);
+        let priced = ContextCost { fixed_bytes: FIXED_06B, bytes_per_cell: CELL_06B };
+        let made = fitted_cells(desired, one, priced, free, headroom);
+        assert_eq!(refitted_cells(desired, one, priced, (made, priced.bytes(made)), free, headroom), None);
+        assert_eq!(refitted_cells(desired, one, priced, (made, priced.bytes(made) - (64 << 20)), free, headroom), None, "nor one that took less");
+        assert_eq!(refitted_cells(desired, one, priced, (0, GIB), free, headroom), None, "and no context says nothing");
+        // One sequence past the share stays one sequence while the headroom allows.
+        let small = 12 * GIB;
+        let made = fitted_cells(desired, one, priced, small, 0);
+        assert_eq!(made, one);
+        let (cells, _) = refitted_cells(desired, one, priced, (made, priced.bytes(made) + GIB), small, 0).unwrap();
+        assert_eq!(cells, one, "a whole sequence, as it was granted");
+        let (cells, _) = refitted_cells(desired, one, priced, (made, priced.bytes(made) + GIB), small, headroom).unwrap();
+        assert!(cells < one, "and less where what it took leaves no headroom: {cells}");
+        // And a refit is never more than was made.
+        let (cells, _) = refitted_cells(8192, 4096, priced, (8192, priced.bytes(8192) + 1), free, headroom).unwrap();
+        assert_eq!(cells, 8192);
     }
 
     #[test]

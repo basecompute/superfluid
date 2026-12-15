@@ -304,6 +304,7 @@ pub trait TextCodec: Send {
     fn tool_fragment_mode(&self) -> crate::tool_fragment::ToolFragmentMode {
         match self.tool_envelope() {
             ToolEnvelope::Json => crate::tool_fragment::ToolFragmentMode::Json,
+            ToolEnvelope::Gemma => crate::tool_fragment::ToolFragmentMode::Gemma,
             _ => crate::tool_fragment::ToolFragmentMode::None,
         }
     }
@@ -320,14 +321,68 @@ pub trait TextCodec: Send {
         self.decode(&[token])
     }
 
+    /// `token`'s bytes inside a tool call. Gemma 4 quotes a string argument with `<|"|>`, a
+    /// special token the engine decodes to nothing; inside a call it is the wire's quote, so it
+    /// keeps its literal text. Without it the parser cannot tell where a string ends: a file's
+    /// `, however:` reads as a new argument and a `}` as the end of the call.
+    ///
+    /// GLM's `<arg_key>`, `</arg_key>`, `<arg_value>` and `</arg_value>` are the same case where
+    /// the tokenizer has them as special tokens of no text (a checkpoint's `tokenizer.json`
+    /// flags them so): they are all that separates a call's name from its keys and values, so
+    /// without them the whole body reads as one long name.
+    fn tool_token_bytes(&self, token: u32) -> Vec<u8> {
+        let bytes = self.token_bytes(token);
+        if !bytes.is_empty() {
+            return bytes;
+        }
+        let kept: &[&str] = match self.tool_envelope() {
+            ToolEnvelope::Gemma => &[GEMMA_QUOTE_STR],
+            ToolEnvelope::Glm => &GLM_ARG_MARKERS,
+            _ => return bytes,
+        };
+        let literal = self.marker_literal(token);
+        if kept.contains(&literal.as_str()) {
+            return literal.into_bytes();
+        }
+        bytes
+    }
+
     fn structural_tag(&self, tool_jsons: &[String], at_least_one: bool) -> Option<String> {
         let (begin, end) = self.tool_call_delimiters()?;
-        self.tool_envelope().structural_tag(tool_jsons, &begin, &end, at_least_one)
+        self.tool_envelope()
+            .structural_tag_quoted(tool_jsons, &begin, &end, at_least_one, self.tool_string_quote())
+    }
+
+    /// The id of the token Gemma 4 quotes a string argument with, `<|"|>`, when this codec's
+    /// tool wire is Gemma's and the vocabulary has it as one token of no text of its own (so a
+    /// grammar has to name it by id).
+    fn tool_string_quote(&self) -> Option<u32> {
+        if self.tool_envelope() != ToolEnvelope::Gemma {
+            return None;
+        }
+        // `encode` may open with a BOS; what it gives an empty text is that prefix.
+        let prefix = self.encode("");
+        let ids = self.encode(GEMMA_QUOTE_STR);
+        match ids.strip_prefix(prefix.as_slice()).unwrap_or(&ids) {
+            [id] if self.token_bytes(*id).is_empty() && self.marker_literal(*id) == GEMMA_QUOTE_STR => Some(*id),
+            _ => None,
+        }
     }
 
     fn response_format_tag(&self, json_schema: &str) -> Option<String> {
         let _ = json_schema;
         None
+    }
+
+    /// `response_format_tag` for a request's template kwargs, for a dialect
+    /// whose generation prompt opens a reasoning block or not by them.
+    fn response_format_tag_for(
+        &self,
+        json_schema: &str,
+        kwargs: &serde_json::Map<String, serde_json::Value>,
+    ) -> Option<String> {
+        let _ = kwargs;
+        self.response_format_tag(json_schema)
     }
 
     fn parse_tool_call(&self, raw: &str) -> Option<(String, String)> {
@@ -529,6 +584,8 @@ pub fn parse_json_tool_call(raw: &str) -> Option<(String, String)> {
     None
 }
 const GEMMA_QUOTE: [char; 5] = ['<', '|', '"', '|', '>'];
+/// Gemma 4's string quote, a special token of its own.
+pub const GEMMA_QUOTE_STR: &str = "<|\"|>";
 
 fn gemma_at(cs: &[char], p: usize, pat: &[char]) -> bool {
     p + pat.len() <= cs.len() && cs[p..p + pat.len()] == *pat
@@ -566,7 +623,7 @@ fn gemma_parse_string(cs: &[char], p: &mut usize) -> String {
 
 const GEMMA_MAX_DEPTH: usize = 128;
 
-fn gemma_parse_value(cs: &[char], p: &mut usize, in_array: bool) -> serde_json::Value {
+pub(crate) fn gemma_parse_value(cs: &[char], p: &mut usize, in_array: bool) -> serde_json::Value {
     gemma_parse_value_at(cs, p, in_array, 0)
 }
 
@@ -920,6 +977,49 @@ impl Delims {
         let prop = schemas.and_then(|s| s.property(name, key));
         let root = schemas.and_then(|s| s.params(name)).unwrap_or(&serde_json::Value::Null);
         declared_value(raw, prop, root, StringUnion::Verbatim)
+    }
+
+    /// Whether `value` hands this argument's text back as it stands, whatever it reads: the
+    /// tool declares it a string, alone or in a union. Only then can it stream before its close.
+    fn verbatim(&self, name: &str, key: &str, schemas: Option<&ToolSchemas>) -> bool {
+        let Some(prop) = schemas.and_then(|s| s.property(name, key)) else {
+            return false;
+        };
+        let root = schemas.and_then(|s| s.params(name)).unwrap_or(&serde_json::Value::Null);
+        schema_types(prop, root).contains(&"string")
+    }
+
+    /// The argument still being written past `cursor` (where `closed_args` stopped), when its
+    /// text can stream as it stands: its key, and where its value starts.
+    pub(crate) fn open_string_arg(
+        &self,
+        raw: &str,
+        cursor: usize,
+        schemas: Option<&ToolSchemas>,
+    ) -> Option<(String, usize)> {
+        if self.val_close.is_empty() {
+            return None;
+        }
+        let name = self.peek_name(raw)?;
+        let ks = cursor + raw[cursor..].find(&self.key_open)? + self.key_open.len();
+        let ke = raw[ks..].find(&self.key_close)?;
+        let key = raw[ks..ks + ke].trim().to_string();
+        let vs = ks + ke + self.key_close.len();
+        (!key.is_empty() && self.verbatim(&name, &key, schemas)).then_some((key, vs))
+    }
+
+    /// How much of an open value's text is settled, `rest` being what follows the text already
+    /// read: up to its close once that has arrived (true), else all but a tail that could be
+    /// the start of the close.
+    pub(crate) fn settled_value(&self, rest: &str) -> (usize, bool) {
+        if let Some(i) = rest.find(&self.val_close) {
+            return (i, true);
+        }
+        let hold = (1..self.val_close.len())
+            .rev()
+            .find(|&h| self.val_close.is_char_boundary(h) && rest.ends_with(&self.val_close[..h]))
+            .unwrap_or(0);
+        (rest.len() - hold, false)
     }
 
     pub(crate) fn parse(&self, raw: &str, schemas: Option<&ToolSchemas>) -> Option<(String, String)> {
@@ -1345,6 +1445,8 @@ const GLM_ARG_KEY_OPEN: &str = "<arg_key>";
 const GLM_ARG_KEY_CLOSE: &str = "</arg_key>";
 const GLM_ARG_VALUE_OPEN: &str = "<arg_value>";
 const GLM_ARG_VALUE_CLOSE: &str = "</arg_value>";
+/// The markers inside a GLM call; see [`TextCodec::tool_token_bytes`].
+const GLM_ARG_MARKERS: [&str; 4] = [GLM_ARG_KEY_OPEN, GLM_ARG_KEY_CLOSE, GLM_ARG_VALUE_OPEN, GLM_ARG_VALUE_CLOSE];
 
 fn glm_value_format(schema: Option<&serde_json::Value>, params: &serde_json::Value) -> serde_json::Value {
     let any_text = serde_json::json!({ "type": "any_text" });
@@ -1406,7 +1508,7 @@ fn fixed_values(schema: &serde_json::Value, root: &serde_json::Value, depth: u32
     None
 }
 
-fn python_json(v: &serde_json::Value) -> String {
+pub(crate) fn python_json(v: &serde_json::Value) -> String {
     match v {
         serde_json::Value::Array(a) => format!("[{}]", a.iter().map(python_json).collect::<Vec<_>>().join(", ")),
         serde_json::Value::Object(o) => format!(
@@ -1500,8 +1602,37 @@ const GEMMA_STRING: &str = r"[A-Za-z0-9_.:/=@+-][A-Za-z0-9 _.:/=@+-]*";
 
 const ATEM_STRING: &str = r"[A-Za-z0-9_.:/=@+,(){}\[\]!?'-][A-Za-z0-9 _.:/=@+,(){}\[\]!?'-]*";
 
-fn gemma_value_format(schema: &serde_json::Value) -> serde_json::Value {
-    value_format(schema, GEMMA_STRING)
+/// Any text, newlines included: between Gemma's quote tokens a string holds whatever the
+/// argument does. No character the pattern admits renders as the quote token.
+const GEMMA_QUOTED_BODY: &str = r"[\s\S]*";
+
+/// A Gemma value. With the quote token's id a string is the model's own `<|"|>…<|"|>` (the token
+/// matched by id, since it renders as no text) holding any text; without it, the bare form
+/// limited to [`GEMMA_STRING`], which nothing the parser splits on can enter.
+fn gemma_value_format(schema: &serde_json::Value, quote: Option<u32>) -> serde_json::Value {
+    let Some(q) = quote else {
+        return value_format(schema, GEMMA_STRING);
+    };
+    let quoted = |content: serde_json::Value| {
+        serde_json::json!({
+            "type": "sequence",
+            "elements": [
+                { "type": "token", "token": q },
+                content,
+                { "type": "token", "token": q },
+            ]
+        })
+    };
+    if let Some(vals) = schema.get("enum").and_then(|e| e.as_array()) {
+        if !vals.is_empty() && vals.iter().all(|v| v.is_string()) {
+            return quoted(value_format(schema, GEMMA_STRING));
+        }
+        return value_format(schema, GEMMA_STRING);
+    }
+    match schema.get("type").and_then(|t| t.as_str()).unwrap_or("string") {
+        "string" => quoted(serde_json::json!({ "type": "regex", "pattern": GEMMA_QUOTED_BODY })),
+        _ => value_format(schema, GEMMA_STRING),
+    }
 }
 
 fn atem_call_body_format(name: &str, params: &serde_json::Value) -> serde_json::Value {
@@ -1543,7 +1674,7 @@ fn atem_call_body_format(name: &str, params: &serde_json::Value) -> serde_json::
     serde_json::json!({ "type": "sequence", "elements": elements })
 }
 
-fn gemma_call_body_format(name: &str, params: &serde_json::Value) -> serde_json::Value {
+fn gemma_call_body_format(name: &str, params: &serde_json::Value, quote: Option<u32>) -> serde_json::Value {
     let props = params.get("properties").and_then(|p| p.as_object());
     let required: Vec<String> = params
         .get("required")
@@ -1560,7 +1691,7 @@ fn gemma_call_body_format(name: &str, params: &serde_json::Value) -> serde_json:
             "type": "sequence",
             "elements": [
                 { "type": "const_string", "value": format!("{key}:") },
-                gemma_value_format(&schema),
+                gemma_value_format(&schema, quote),
             ]
         })
     };
@@ -1650,6 +1781,19 @@ impl ToolEnvelope {
         end: &str,
         at_least_one: bool,
     ) -> Option<String> {
+        self.structural_tag_quoted(tool_jsons, begin, end, at_least_one, None)
+    }
+
+    /// As [`Self::structural_tag`], with the id of the token a Gemma string is quoted with
+    /// (`TextCodec::tool_string_quote`); other envelopes ignore it.
+    pub fn structural_tag_quoted(
+        &self,
+        tool_jsons: &[String],
+        begin: &str,
+        end: &str,
+        at_least_one: bool,
+        quote: Option<u32>,
+    ) -> Option<String> {
         if tool_jsons.is_empty() || begin.is_empty() || end.is_empty() {
             return None;
         }
@@ -1724,7 +1868,7 @@ impl ToolEnvelope {
                     tags.push(serde_json::json!({
                         "type": "tag",
                         "begin": begin,
-                        "content": gemma_call_body_format(name, &params),
+                        "content": gemma_call_body_format(name, &params, quote),
                         "end": end,
                     }));
                 }
@@ -1904,6 +2048,13 @@ impl TextCodec for WithToolEnvelope {
     }
     fn response_format_tag(&self, json_schema: &str) -> Option<String> {
         self.inner.response_format_tag(json_schema)
+    }
+    fn response_format_tag_for(
+        &self,
+        json_schema: &str,
+        kwargs: &serde_json::Map<String, serde_json::Value>,
+    ) -> Option<String> {
+        self.inner.response_format_tag_for(json_schema, kwargs)
     }
     fn render_system_with_tools(
         &self,
@@ -2654,6 +2805,13 @@ pub fn auto_codec(
 pub fn auto_codec_from_tokenizer(
     tok: std::sync::Arc<dyn superfluid_engine::Tokenizer>,
 ) -> (Box<dyn TextCodec + Send + Sync>, &'static str) {
+    // Qwen4 states its reasoning effort in a system turn, gives tool results a
+    // `tool` turn and keeps a tight think block on every assistant turn: the
+    // curated ChatML dialect would frame it as Qwen3.5, and its Jinja template is
+    // for compatibility only (no anti-injection), so it gets its own codec.
+    if let Ok(c) = crate::qwen4::Qwen4Codec::from_tokenizer(std::sync::Arc::clone(&tok)) {
+        return (Box::new(c), "qwen4");
+    }
     let tmpl = crate::template_codec::TemplateCodec::from_tokenizer(std::sync::Arc::clone(&tok)).ok();
     let curated = chatml_codec_from_tokenizer(std::sync::Arc::clone(&tok)).ok();
     if let Some(c) = curated {
@@ -3165,6 +3323,108 @@ mod glm_call_tests {
         assert_eq!(el[2]["elements"][1]["content"]["json_schema"]["$defs"]["P"]["type"], "object");
         assert_eq!(el[3]["elements"][0]["value"], "<arg_key>why</arg_key>");
         assert_eq!(el[3]["elements"][1]["content"]["type"], "any_text");
+    }
+
+    #[test]
+    fn glm_argument_markers_keep_their_text_inside_a_tool_call() {
+        // Tokens 10 to 13 stand for GLM's argument markers and 9 for `<think>`: special tokens,
+        // no bytes of their own, as a checkpoint's `tokenizer.json` has them.
+        const SPECIALS: [(u32, &str); 5] = [
+            (9, "<think>"),
+            (10, GLM_ARG_KEY_OPEN),
+            (11, GLM_ARG_KEY_CLOSE),
+            (12, GLM_ARG_VALUE_OPEN),
+            (13, GLM_ARG_VALUE_CLOSE),
+        ];
+        fn special(token: u32) -> Option<&'static str> {
+            SPECIALS.iter().find(|(id, _)| *id == token).map(|(_, s)| *s)
+        }
+        struct T(ToolEnvelope);
+        impl TextCodec for T {
+            fn encode(&self, text: &str) -> Vec<u32> {
+                MockCodec.encode(text)
+            }
+            fn token_bytes(&self, token: u32) -> Vec<u8> {
+                if special(token).is_some() { Vec::new() } else { MockCodec.token_bytes(token) }
+            }
+            fn marker_literal(&self, token: u32) -> String {
+                special(token).map(String::from).unwrap_or_else(|| self.decode(&[token]))
+            }
+            fn tool_envelope(&self) -> ToolEnvelope {
+                self.0
+            }
+        }
+        let glm = T(ToolEnvelope::Glm);
+        for (id, literal) in &SPECIALS[1..] {
+            assert_eq!(glm.tool_token_bytes(*id), literal.as_bytes());
+            assert!(glm.token_bytes(*id).is_empty(), "outside a call {literal} stays silent");
+            for other in [ToolEnvelope::Json, ToolEnvelope::Gemma, ToolEnvelope::Atem, ToolEnvelope::Harmony] {
+                assert!(T(other).tool_token_bytes(*id).is_empty(), "other wires are left as they were");
+            }
+        }
+        assert!(glm.tool_token_bytes(9).is_empty(), "a special token that is not the wire's stays silent");
+        let a = MOCK_BASE + b'a' as u32;
+        assert_eq!(glm.tool_token_bytes(a), b"a");
+
+        // The call of issue #231: `read` with arguments `i` and `path`.
+        let mut body: Vec<u32> = MockCodec.encode("read");
+        for (key, value) in [("i", "read"), ("path", "deploy/sunshine.py:300-320")] {
+            body.push(10);
+            body.extend(MockCodec.encode(key));
+            body.extend([11, 12]);
+            body.extend(MockCodec.encode(value));
+            body.push(13);
+        }
+        let text = |bytes: &dyn Fn(u32) -> Vec<u8>| String::from_utf8(body.iter().flat_map(|&t| bytes(t)).collect()).unwrap();
+        // With the markers gone the whole body is a name, the tool the client is told does not exist.
+        let run_together = text(&|t| glm.token_bytes(t));
+        assert_eq!(run_together, "readireadpathdeploy/sunshine.py:300-320");
+        assert_eq!(parse_glm_tool_call(&run_together, None), Some((run_together.clone(), "{}".to_string())));
+        // With them kept it is the call the model wrote.
+        let (name, args) = parse_glm_tool_call(&text(&|t| glm.tool_token_bytes(t)), None).unwrap();
+        assert_eq!(name, "read");
+        let args: serde_json::Value = serde_json::from_str(&args).unwrap();
+        assert_eq!(args, serde_json::json!({"i": "read", "path": "deploy/sunshine.py:300-320"}));
+    }
+
+    #[test]
+    fn gemma_quote_token_keeps_its_text_inside_a_tool_call() {
+        // Token 7 stands for `<|"|>`: no bytes of its own, like every `<|...|>` the engine decodes.
+        struct T(ToolEnvelope);
+        impl TextCodec for T {
+            fn encode(&self, text: &str) -> Vec<u32> {
+                // A BOS first, as the engine's encode gives one.
+                let mut ids = vec![1];
+                ids.extend(if text == GEMMA_QUOTE_STR { vec![7] } else { MockCodec.encode(text) });
+                ids
+            }
+            fn token_bytes(&self, token: u32) -> Vec<u8> {
+                if token == 7 { Vec::new() } else { MockCodec.token_bytes(token) }
+            }
+            fn marker_literal(&self, token: u32) -> String {
+                if token == 7 { GEMMA_QUOTE_STR.to_string() } else { self.decode(&[token]) }
+            }
+            fn tool_envelope(&self) -> ToolEnvelope {
+                self.0
+            }
+        }
+        let gemma = T(ToolEnvelope::Gemma);
+        assert_eq!(gemma.tool_token_bytes(7), GEMMA_QUOTE_STR.as_bytes());
+        assert!(gemma.token_bytes(7).is_empty(), "outside a call it stays silent");
+        let a = MOCK_BASE + b'a' as u32;
+        assert_eq!(gemma.tool_token_bytes(a), b"a");
+        assert!(T(ToolEnvelope::Json).tool_token_bytes(7).is_empty(), "other wires are left as they were");
+        assert_eq!(gemma.tool_string_quote(), Some(7), "the grammar names the quote by id");
+        assert_eq!(T(ToolEnvelope::Json).tool_string_quote(), None);
+        assert_eq!(MockChatCodec.tool_string_quote(), None, "no quote token, no id");
+
+        // With the quotes kept, a string that holds `, key:` and `}` parses whole.
+        let content = "Tea, however: it is old.\nfn main() } {";
+        let raw = format!("call:write_file{{path:{q}t.md{q},content:{q}{content}{q}}}", q = GEMMA_QUOTE_STR);
+        let (_, args) = parse_gemma_tool_call(&raw).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&args).unwrap();
+        assert_eq!(v["content"], content);
+        assert_eq!(v.as_object().unwrap().len(), 2);
     }
 
     #[test]
@@ -3851,7 +4111,7 @@ impl TextCodec for ChatMlCodec {
             None => {
                 let (begin, end) = self.tool_call_delimiters()?;
                 self.tool_envelope()
-                    .structural_tag(tool_jsons, &begin, &end, at_least_one)
+                    .structural_tag_quoted(tool_jsons, &begin, &end, at_least_one, self.tool_string_quote())
             }
         }
     }
@@ -4175,7 +4435,7 @@ mod tests {
         let params = serde_json::json!({"type": "object",
             "properties": {"pattern": {"type": "string"}, "path": {"type": "string"}},
             "required": ["pattern", "path"]});
-        let body = gemma_call_body_format("grep", &params);
+        let body = gemma_call_body_format("grep", &params, None);
         let keys: Vec<String> = body["elements"]
             .as_array()
             .unwrap()
@@ -4218,6 +4478,34 @@ mod tests {
                 e.name()
             );
         }
+    }
+
+    #[test]
+    fn gemma_forced_call_quotes_strings_with_the_quote_token() {
+        let tool = r#"{"name":"write_file","parameters":{"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"},"n":{"type":"integer"},"mode":{"type":"string","enum":["a","w"]}},"required":["path","content","n","mode"]}}"#.to_string();
+        let tag = ToolEnvelope::Gemma
+            .structural_tag_quoted(std::slice::from_ref(&tool), "<|tool_call>", "<tool_call|>", true, Some(42))
+            .expect("gemma tag");
+        let v: serde_json::Value = serde_json::from_str(&tag).unwrap();
+        let body = v["format"]["tags"][0]["content"]["elements"].as_array().unwrap().clone();
+        // call:write_file{  content  ,  mode  ,  n  ,  path  }  — required keys, sorted.
+        let value = |i: usize| body[i]["elements"][1].clone();
+        let quoted = |val: &serde_json::Value| {
+            let e = val["elements"].as_array().cloned().unwrap_or_default();
+            e.len() == 3 && e[0] == serde_json::json!({"type": "token", "token": 42}) && e[2] == e[0]
+        };
+        assert_eq!(body[1]["elements"][0]["value"], "content:");
+        assert!(quoted(&value(1)), "a string sits between quote tokens: {}", value(1));
+        assert_eq!(value(1)["elements"][1]["pattern"], GEMMA_QUOTED_BODY, "and may hold any text");
+        assert!(quoted(&value(3)), "a string enum is quoted too");
+        assert_eq!(value(3)["elements"][1]["type"], "or");
+        assert_eq!(value(5)["pattern"], "-?[0-9]+", "a number stays bare");
+        assert!(quoted(&value(7)), "path");
+        let unquoted = ToolEnvelope::Gemma
+            .structural_tag(&[tool], "<|tool_call>", "<tool_call|>", true)
+            .unwrap();
+        assert!(unquoted.contains(GEMMA_STRING.replace('\\', "\\\\").as_str()), "no id: the bare form as before");
+        assert!(!unquoted.contains("\"token\""));
     }
 
     #[test]
@@ -4517,6 +4805,41 @@ mod learned_tool_wire_tests {
         );
         let mut cursor = None;
         assert_eq!(d.closed_args(raw, &mut cursor, None)[0].1, serde_json::json!(8080));
+    }
+
+    #[test]
+    fn an_open_string_argument_is_the_text_its_close_will_give() {
+        let d = qwen_delims();
+        let s = super::ToolSchemas::from_values(&[serde_json::json!({"name": "f", "parameters": {"properties": {
+            "text": {"type": "string"},
+            "either": {"anyOf": [{"type": "string"}, {"type": "integer"}]},
+            "n": {"type": "integer"}
+        }}})]);
+        // What streams before the close has to be what the close types: a declared string reads
+        // back as written, whatever it says.
+        for raw in ["8080", "true", " {\"k\": 1} ", "\n  indented\n", ""] {
+            for key in ["text", "either"] {
+                assert_eq!(d.value("f", key, raw, Some(&s)), serde_json::json!(raw), "{key} {raw:?}");
+                assert!(d.verbatim("f", key, Some(&s)));
+            }
+        }
+        assert!(!d.verbatim("f", "n", Some(&s)) && !d.verbatim("f", "undeclared", Some(&s)) && !d.verbatim("f", "text", None));
+
+        let head = "<function=f>\n<parameter=n>\n1\n</parameter>\n";
+        let raw = format!("{head}<parameter=text>\nso far");
+        let mut cursor = None;
+        assert_eq!(d.closed_args(&raw, &mut cursor, Some(&s)).len(), 1);
+        let at = cursor.expect("past the closed argument");
+        let (key, vs) = d.open_string_arg(&raw, at, Some(&s)).expect("the string still open");
+        assert_eq!((key.as_str(), &raw[vs..]), ("text", "so far"));
+        assert_eq!(d.open_string_arg(&raw, at, None), None, "untyped: known only once closed");
+        assert_eq!(d.open_string_arg(&format!("{head}<parameter=n>\n2"), at, Some(&s)), None);
+        assert_eq!(d.open_string_arg(&format!("{head}<parameter=te"), at, Some(&s)), None, "the key is still open");
+
+        assert_eq!(d.settled_value("abc"), (3, false));
+        assert_eq!(d.settled_value("abc\n</par"), (3, false), "a tail that may be the close is held");
+        assert_eq!(d.settled_value("abc\n</parameter>\n<x"), (3, true));
+        assert_eq!(d.settled_value("caf\u{e9}\n"), ("caf\u{e9}".len(), false));
     }
 
     #[cfg(feature = "basert")]

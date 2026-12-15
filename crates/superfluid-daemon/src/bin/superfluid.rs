@@ -71,7 +71,7 @@ fn runtime_cmd(args: &[String]) {
     }
     let (Some(sub), Some(name)) = (args.first(), args.get(1)) else { usage() };
     let rest = superfluid_daemon::cli::split_equals(&args[2..], |f| {
-        Some(matches!(f, "--version" | "--backend" | "--from" | "--sha256"))
+        Some(matches!(f, "--version" | "--backend" | "--from" | "--sha256" | "--published-by"))
     });
     let (id, rest) = superfluid_daemon::cli::runtime_target(sub, name, &rest).unwrap_or_else(|e| {
         eprintln!("superfluid: {e}");
@@ -168,15 +168,19 @@ fn runtime_cmd(args: &[String]) {
             }
         }
         "update" => {
-            if !rest.is_empty() {
-                usage();
-            }
+            // The newest install at once, as asked by hand. An automatic update under a wait names the day a release
+            // was to be out by (`runtime_updates`).
+            let published_by = match rest {
+                [] => None,
+                [flag, day] if flag == "--published-by" => Some(day.clone()),
+                _ => usage(),
+            };
             let Some(current) = installs::default(&catalog, id) else {
                 fail(format!("{id} is not installed: `superfluid runtime install {id}` installs it"))
             };
             let was_pinned = installs::pinned(&catalog, id).as_deref() == Some(current.name.as_str());
             let installer = installs::installer(&catalog, id).unwrap_or_else(|e| fail(e));
-            let req = Request { backend: Some(family(&current.manifest.backend)), ..Request::default() };
+            let req = Request { backend: Some(family(&current.manifest.backend)), published_by, ..Request::default() };
             let plans = installs::plan(&installer, &req).unwrap_or_else(|e| fail(e));
             let newest = &plans.plans[0];
             let installed = installs::list(&catalog, id).iter().any(|i| i.name == newest.install);
@@ -459,8 +463,15 @@ fn media_cmd(args: &[String]) {
 
 
 fn main() {
-    use superfluid_daemon::cli;
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    use superfluid_daemon::{autoupdate, cli};
+    let given: Vec<String> = std::env::args().skip(1).collect();
+    // `--no-update` is any command's, for that run, and for what it starts (a server `launch` starts).
+    let (args, no_update) = autoupdate::strip_no_update(&given);
+    if no_update {
+        std::env::set_var(autoupdate::NO_UPDATE_ENV, "1");
+    }
+    // An update due here is made before the command, which the new version then runs in this process's place.
+    autoupdate::at_launch(&args, no_update);
     let command = args.first().map(String::as_str);
     match command {
         None => {

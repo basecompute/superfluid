@@ -72,11 +72,11 @@ A `cache_control` breakpoint on a tool, a `system` block or a content block pins
 
 ```json
 {
-  "id": "msg_superfluid_12", "type": "message", "role": "assistant", "model": "Qwen3-4B",
+  "id": "msg_5f0c9a1e7b3d4862a9c0e1f4", "type": "message", "role": "assistant", "model": "Qwen3-4B",
   "content": [
     {"type": "thinking", "thinking": "...", "signature": ""},
     {"type": "text", "text": "..."},
-    {"type": "tool_use", "id": "toolu_418", "name": "get_weather", "input": {"city": "Oslo"}}
+    {"type": "tool_use", "id": "toolu_5f0c9a1e7b3d4862a9c0e1f4_418", "name": "get_weather", "input": {"city": "Oslo"}}
   ],
   "stop_reason": "tool_use", "stop_sequence": null,
   "usage": {"input_tokens": 24, "cache_creation_input_tokens": 96,
@@ -84,6 +84,7 @@ A `cache_control` breakpoint on a tool, a `system` block or a content block pins
 }
 ```
 
+- Each newly generated message gets a random `id`, and each `tool_use` id carries it, so no two generations share an id, in one run of the server or across a restart. A retry with the same [`Idempotency-Key`](openai_compatible_server.md#retrying-with-idempotency-key) is the first answer replayed, with the ids it had: a `tool_use` id seen before is the same call, not one to run again.
 - `stop_reason` is `end_turn`, `max_tokens` or `tool_use`. A reply cut by `max_tokens` may hold a truncated `tool_use`; do not run it.
 - `cache_read_input_tokens` is the prefix served from the prefix cache; `cache_creation_input_tokens` is what this request's breakpoints pinned beyond that.
 - A tool block the parser could not read is returned as a `text` block with the raw text.

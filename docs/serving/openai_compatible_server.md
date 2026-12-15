@@ -91,7 +91,7 @@ curl http://127.0.0.1:8453/v1/chat/completions -H 'content-type: application/jso
 
 ```json
 {
-  "id": "chatcmpl-superfluid-17", "object": "chat.completion", "model": "Qwen3-4B",
+  "id": "chatcmpl-5f0c9a1e7b3d4862a9c0e1f4", "object": "chat.completion", "model": "Qwen3-4B",
   "choices": [{
     "index": 0,
     "message": {"role": "assistant", "content": "...", "reasoning_content": "...", "tool_calls": [...]},
@@ -104,6 +104,7 @@ curl http://127.0.0.1:8453/v1/chat/completions -H 'content-type: application/jso
 ```
 
 - `reasoning_content` appears when the model produced reasoning; `tool_calls` when calls were parsed.
+- Each newly generated reply gets a random `id`, and each tool call's `id` carries it with the call's number in the reply (`call_5f0c9a1e7b3d4862a9c0e1f4_0`), so no two generations share an id, in one run of the server or across a restart. A retry with the same [`Idempotency-Key`](#retrying-with-idempotency-key) is the first answer replayed, with the ids it had: a tool call `id` seen before is the same call, not one to run again.
 - `finish_reason` is `stop`, `length` or `tool_calls`. A reply cut by the token cap is `length` even if it holds a tool call; do not run it.
 - `cached_tokens` is the prompt prefix served from the prefix cache (also in the `x-superfluid-warm` header).
 - `superfluid.spec` appears only when [speculative decoding](../features/speculative_decoding.md) ran.
@@ -192,6 +193,7 @@ Send `Idempotency-Key: <any string up to 255 characters>` with a POST, on any ro
 
 - A connection that dropped mid-stream does not stop the generation. A retry reads the stream from its first event, then follows it to its end, so a client that keeps nothing from the dropped attempt reads one complete stream.
 - A finished answer is kept for 24 hours under `<sessions>/idempotency` and replayed after a restart.
+- A replayed answer has the ids of the first one, the reply's and each tool call's, in every API format. Only a request that generates anew, under another key or none, gets new ids.
 - A request a restart cut short runs again under its key.
 - A key belongs to the credential it came with: another API key with the same string is another request.
 - The same key with another request body, or on another route, is refused with `422` (`code: idempotency_key`).

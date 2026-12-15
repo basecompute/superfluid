@@ -27,6 +27,8 @@ superfluid help runtime           # one command's help
 superfluid --version              # also -V, superfluid version
 ```
 
+`--no-update`, given to any command before a `--`, makes no automatic update for that run ([Updating Superfluid](updating.md#automatic-updates)).
+
 Flags of `serve`, `launch`, `runtime`, `session`, `media` and `self` take their value as `--flag value` or `--flag=value`. `top`, `node join` and `superfluid-noded` take only `--flag value`. The last occurrence of a scalar flag wins; repeatable flags accumulate.
 
 `fleet token` and `node join` are described in [Distributed serving](distributed_serving.md).
@@ -102,7 +104,7 @@ With no `--runtime`, a model id goes to `llamacpp` when its repo name contains `
 | `--max-batch <N>` | 8 | Concurrent decode lanes. Alias `--max-batch-size`. |
 | `--max-tokens <N>` | fill the context | Generation cap for requests that set none. |
 | `--kv-bits <N>` | 0 (auto) | KV cache type: 4 (q4_0), 8 (q8_0), 16 (f16) or 84 (K q8_0 / V q4_0). `basert` only. |
-| `--dialect <name>` | `auto` | Chat codec: `auto`, `chatml`, `template`, `atem` or `raw`. See [Chat templates](../features/chat_templates.md). |
+| `--dialect <name>` | `auto` | Chat codec: `auto`, `chatml`, `qwen4`, `template`, `atem` or `raw`. See [Chat templates](../features/chat_templates.md). |
 | `--tool-call-parser <name>` | `auto` | Override the tool-call format: `json`, `atem`, `gemma`, `harmony` or `glm`; must agree with the template. |
 | `--temperature <F>` | model default | Default temperature, 0-2. |
 | `--top-p <F>` | model default | Default nucleus truncation, 0-1. |
@@ -140,7 +142,7 @@ See [Sessions](../features/sessions.md).
 |---|---|---|
 | `--tick-decode-budget <N>` | 0 (`--max-batch` × 32) | Decode tokens per tick across all lanes. |
 | `--tick-target-ms <N>` | 2000 | Tick duration while every lane is busy (250 max on `llamacpp`, `mlx`). |
-| `--prefill-budget <N>` | 4096 | Prompt tokens per tick, 64-4096; `0` is adaptive. |
+| `--prefill-budget <N>` | 4096 | Prompt tokens per tick, 64-4096; `0` is adaptive. A number given bounds every tick. Not given, a prompt with nothing running beside it may take one whole engine chunk a tick where the engine prefills more than 4096 tokens in one forward. |
 | `--starvation-ticks <N>` | 8 | Ticks before a starved lane is served first; also the queue aging period. |
 | `--class-lanes <class>=N[,...]` | uncapped | Lane cap per QoS class, e.g. `background=2,agent=6`. |
 | `--http-default-qos <class>` | `agent` | Class for HTTP requests that name none. |
@@ -171,6 +173,7 @@ See [Scheduling](../features/scheduling.md).
 | `--spec-max-temperature <F>` | none | Cap a temperature that comes from the model's default while speculating. |
 | `--dspark-confidence <F>` | engine default | DSpark confidence threshold. |
 | `--spec-bitexact` / `--no-spec-bitexact` | off | Make speculative and plain decoding bit-exact (slower). |
+| `--spec-deterministic` / `--no-spec-deterministic` | engine default | Keep, or give up, the fixed repeatable rounds the engine pins a strategy to (a DFlash 2 drafter on a Qwen4 model). Pinned, the adaptive depth and the speed gates are off whatever their flags say. Repeatable is for one request at a time and is not bit-exact: see the limits under [Gates](../features/speculative_decoding.md#gates). |
 
 See [Speculative decoding](../features/speculative_decoding.md).
 
@@ -231,7 +234,7 @@ superfluid launch [--json]                          # list the agents and whethe
 superfluid launch <agent> [--model <m>] [--http <addr:port>] [--api-key <key>] [--print] [-- <agent args>...]
 ```
 
-Runs `claude`, `codex`, `pi`, `opencode`, `hermes`, `cline`, `openclaw` or the `ollama` CLI pointed at the server on `--http`, starting `superfluid serve <model>` in the background when nothing answers there. That server's log goes to `$SUPERFLUID_HOME/logs/serve.log`. `--http` defaults to `$SUPERFLUID_HTTP`, else `127.0.0.1:8453`; `--api-key` to `$SUPERFLUID_API_KEY`. `--model` defaults to the model `launch` last started a server with. `--print` shows what would run; arguments after `--` go to the agent. See [Superfluid launch](../integrations/index.md).
+Runs `claude`, `codex`, `pi`, `opencode`, `hermes`, `cline`, `openclaw` or the `ollama` CLI pointed at the server on `--http`, starting `superfluid serve <model>` in the background when nothing answers there and the address is this machine's. At another machine's address it starts nothing and says why it got no answer (on macOS, with a hint when the terminal app is not allowed on the local network). That server's log goes to `$SUPERFLUID_HOME/logs/serve.log`. `--http` defaults to `$SUPERFLUID_HTTP`, else `127.0.0.1:8453`; `--api-key` to `$SUPERFLUID_API_KEY`. `--model` defaults to the model `launch` last started a server with. `--print` shows what would run; arguments after `--` go to the agent. See [Superfluid launch](../integrations/index.md).
 
 `superfluid launch --json` prints the list as one JSON object: `schema` (1; a key is only added under the same number), `agents` (each with `name`, `aliases`, `title`, `binary`, `installed`, `path`, where on `PATH` it was found or null, and `install`), `server` (`pid` and `address` of the server `launch` started, or null) and `last_model` (the model `launch` starts a server with when none answers, or null). With an agent, `--json` is refused.
 
@@ -245,7 +248,7 @@ superfluid stop --drain --pid <pid>   # ask a server you started yourself
 
 Sends the server `launch` started SIGTERM, which ends it without draining: in-flight requests are cut. It then waits up to 90 s for the process to exit. A server started with `superfluid serve` is not touched.
 
-With `--drain` the server is asked to drain instead (see [Quickstart](../getting_started/quickstart.md#stop)), and the command waits until it has exited. `--pid` names a server you started yourself: what `kill -USR1 <pid>` does, and the way to ask on Windows, which has no signal to send.
+With `--drain` the server is asked to drain instead (see [Quickstart](../getting_started/quickstart.md#stop)), and the command waits until it has exited. `--pid` names a server you started yourself, or a `superfluid node join` node, which drains the same way ([Failure handling](distributed_serving.md#failure-handling)): what `kill -USR1 <pid>` does, and the way to ask on Windows, which has no signal to send.
 
 ## `superfluid runtimes`
 
@@ -272,6 +275,8 @@ superfluid runtime options <id> [--json]
 `repair`, `remove` and `use` also take an install as `<id>@<install>`, the way `superfluid runtimes` lists one in its RUNTIME column: `superfluid runtime remove basert@0.3.0-metal` is `superfluid runtime remove basert 0.3.0-metal`, and two installs named both ways are refused. The other actions take the id alone and say so.
 
 `remove <id>` with no install removes the runtime's only install; when it has more, it names them and removes nothing, and `--all` removes every one. The bare id is also how `superfluid runtimes` lists the default install.
+
+An install a running server uses (its worker, or a library it loaded) is neither replaced (`install`, `repair`) nor removed (`remove`) until that server stops; the refusal names its pid. Run in a terminal, `install`, `update`, `repair`, `remove` and `use` may first make an automatic update ([Updating Superfluid](updating.md#automatic-updates)).
 
 See [Runtimes](../models/runtimes.md#managing-installs). `options` lists the knobs the runtime takes on `serve` as `--<id>-<name> <value>`, with the shape of each value and its default. It answers before the runtime is installed or runs here, from the adapter that would install it, so `--llamacpp-lib` can be found when the runtime needs it; see [per-runtime options](../models/runtimes.md#per-runtime-options).
 
@@ -314,10 +319,12 @@ superfluid self update [--version <v>] [--dry-run] [--yes]
 superfluid self check
 superfluid self list
 superfluid self use <v>
+superfluid self auto-update [on|off]
+superfluid self auto-update wait <days>
 superfluid self install --from <dir> [--prefix <dir>]
 ```
 
-`update` installs the newest release that fits this machine beside the current one, proves it starts, and makes it current; the version it replaced stays for `use`. For a copy a package manager or basert installed, it runs that one's update instead (asking first, or with `--yes`). `check` asks whether a newer release is out. `install` places an unpacked release, which is what the install script runs. On Windows, where an ordinary user may make no symbolic link, `current` is a file that holds the version's name, and each command on `PATH` is a small launcher that runs the current version's program; a package manager's copy has its update command named there, not run. See [Updating Superfluid](updating.md).
+`update` installs the newest release that fits this machine beside the current one, proves it starts, and makes it current; the version it replaced stays for `use`. For a copy a package manager or basert installed, it runs that one's update instead (asking first, or with `--yes`). `check` asks whether a newer release is out and, when an automatic update would take another under the wait, which. `auto-update on|off` turns automatic updates on or off (kept in `$SUPERFLUID_HOME/settings.json`), and with neither says whether they are on and, when not, what turns them off, and the wait; `auto-update wait <days>` makes automatic updates wait that many days after a release (0, the default, installs a release as soon as it is out); any command takes `--no-update` for one run without them. `install` places an unpacked release, which is what the install script runs. On Windows, where an ordinary user may make no symbolic link, `current` is a file that holds the version's name, and each command on `PATH` is a small launcher that runs the current version's program; a package manager's copy has its update command named there, not run. See [Updating Superfluid](updating.md).
 
 ## `superfluid session`
 
