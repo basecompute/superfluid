@@ -13,6 +13,9 @@ pub struct Host {
     pub nvidia_driver: Option<String>,
     pub cuda_runtime: Option<u32>,
     pub rocm: bool,
+    /// On Windows, the AMD display driver's HIP runtime is here (`amdhip64_7.dll` in System32), which baseRT's engine runs
+    /// on. It is not `rocm`, which stays false there: llama.cpp's ROCm build for Windows is named with `--backend rocm`.
+    pub hip_driver: bool,
     /// The AMD GPUs by LLVM target (`gfx1151`), as HIP numbers them: the first is device 0 ([`hip_view`]). When
     /// `amd_order_unknown`, the driver's GPUs in node order instead.
     pub amd_gpus: Vec<String>,
@@ -42,23 +45,9 @@ impl Host {
         let mut host = Host::here();
         if host.os == "windows" {
             let system32 = PathBuf::from(std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into())).join("System32");
-            // The loader every Vulkan driver installs; which GPU it finds is llama.cpp's to say.
-            host.vulkan = system32.join("vulkan-1.dll").is_file();
-            host.nvidia_driver = windows_nvidia_driver(&system32);
-            let path: Vec<PathBuf> = std::env::var_os("PATH").map(|p| std::env::split_paths(&p).collect()).unwrap_or_default();
-            host.cuda_runtime = windows_cuda_runtime(&path);
-            // llama.cpp's ROCm build for Windows carries its own runtime, and whether the display driver serves it is
-            // not something a file here says: `--backend rocm` names it. baseRT's engine runs on the driver's HIP
-            // runtime (amdhip64_7.dll) with hipBLAS and hipBLASLt from AMD's HIP SDK, whose hipInfo names the GPUs.
-            host.rocm = system32.join("amdhip64_7.dll").is_file();
             let program_files = PathBuf::from(std::env::var_os("ProgramFiles").unwrap_or_else(|| r"C:\Program Files".into()));
-            let sdks = windows_hip_sdks(&program_files.join("AMD").join("ROCm"), std::env::var_os("HIP_PATH").map(PathBuf::from));
-            host.rocm_runtimes = sdks.iter().map(|(v, _)| v.clone()).collect();
-            if host.rocm {
-                if let Some((_, dir)) = sdks.last() {
-                    host.amd_gpus = windows_amd_gpus(&dir.join("bin").join("hipInfo.exe"));
-                }
-            }
+            let path: Vec<PathBuf> = std::env::var_os("PATH").map(|p| std::env::split_paths(&p).collect()).unwrap_or_default();
+            host = windows_host(host, &system32, &program_files, std::env::var_os("HIP_PATH").map(PathBuf::from), &path);
         }
         if host.os == "linux" {
             host.nvidia_driver = std::fs::read_to_string("/proc/driver/nvidia/version").ok().and_then(|t| nvidia_driver_version(&t));
@@ -113,7 +102,7 @@ impl Host {
     pub fn to_json(&self) -> Value {
         json!({
             "os": self.os, "arch": self.arch, "nvidia_driver": self.nvidia_driver,
-            "cuda_runtime": self.cuda_runtime, "rocm": self.rocm, "amd_gpus": self.amd_gpus,
+            "cuda_runtime": self.cuda_runtime, "rocm": self.rocm, "hip_driver": self.hip_driver, "amd_gpus": self.amd_gpus,
             "amd_order_unknown": self.amd_order_unknown, "rocm_runtimes": self.rocm_runtimes, "vulkan": self.vulkan,
         })
     }
@@ -287,8 +276,27 @@ fn nvidia_driver_version(text: &str) -> Option<String> {
     .map(str::to_string)
 }
 
-/// The NVIDIA driver's version on Windows (`566.36`), from the tool the driver installs beside itself. None without
-/// the driver, or when the tool does not answer.
+/// What [`Host::detect`] reads on Windows, of the directories given: System32, Program Files, the HIP SDK installer's
+/// `HIP_PATH` and the directories of `PATH`.
+pub fn windows_host(mut host: Host, system32: &Path, program_files: &Path, hip_path: Option<PathBuf>, path: &[PathBuf]) -> Host {
+    // The loader every Vulkan driver installs; which GPU it finds is llama.cpp's to say.
+    host.vulkan = system32.join("vulkan-1.dll").is_file();
+    host.nvidia_driver = windows_nvidia_driver(system32);
+    host.cuda_runtime = windows_cuda_runtime(path);
+    // `rocm` stays false: llama.cpp's ROCm build for Windows carries its own runtime, and whether the display driver
+    // serves it is not something a file here says, so `--backend rocm` names it. baseRT's engine runs on the driver's
+    // HIP runtime (amdhip64_7.dll) with hipBLAS and hipBLASLt from AMD's HIP SDK, whose hipInfo names the GPUs.
+    host.hip_driver = system32.join("amdhip64_7.dll").is_file();
+    let sdks = windows_hip_sdks(&program_files.join("AMD").join("ROCm"), hip_path);
+    host.rocm_runtimes = sdks.iter().map(|(v, _)| v.clone()).collect();
+    if host.hip_driver {
+        if let Some((_, dir)) = sdks.last() {
+            host.amd_gpus = windows_amd_gpus(&dir.join("bin").join("hipInfo.exe"));
+        }
+    }
+    host
+}
+
 /// AMD's HIP SDKs for Windows, oldest first, as `(release, directory)`: each `<major.minor>` directory under `root`
 /// (`C:\Program Files\AMD\ROCm`) with hipBLASLt in its `bin`, and `hip_path` (the installer's HIP_PATH) when it is one.
 pub fn windows_hip_sdks(root: &Path, hip_path: Option<PathBuf>) -> Vec<(String, PathBuf)> {
@@ -362,6 +370,8 @@ pub fn hip_info_gpus(text: &str) -> Vec<String> {
         .collect()
 }
 
+/// The NVIDIA driver's version on Windows (`566.36`), from the tool the driver installs beside itself. None without
+/// the driver, or when the tool does not answer.
 fn windows_nvidia_driver(system32: &Path) -> Option<String> {
     let tool = system32.join("nvidia-smi.exe");
     if !tool.is_file() {
@@ -704,6 +714,29 @@ fn local_path(src: &str) -> Option<&str> {
     src.strip_prefix("file://").or_else(|| (!src.contains("://")).then_some(src))
 }
 
+/// The file name of an install's source (`--from`): what follows the last `/` of a URL or of a path. A path on Windows
+/// (`windows`, the host's system) is read as Windows reads one, so what follows its last `\` or its drive too:
+/// `C:\Downloads\x.tar.gz`, `.\files\x.tar.gz` and `C:x.tar.gz` are all `x.tar.gz`.
+pub fn source_name(src: &str, windows: bool) -> &str {
+    match local_path(src) {
+        Some(path) if windows => {
+            let name = path.rsplit(['/', '\\']).next().unwrap_or(path);
+            match name.as_bytes() {
+                [drive, b':', ..] if drive.is_ascii_alphabetic() => &name[2..],
+                _ => name,
+            }
+        }
+        _ => src.rsplit('/').next().unwrap_or(src),
+    }
+}
+
+/// Whether `name` is the name of one file, with no directory, drive or `..` in it: joined to a directory, it is a
+/// file of that directory and nothing else.
+fn names_one_file(name: &str) -> bool {
+    let mut parts = Path::new(name).components();
+    matches!((parts.next(), parts.next()), (Some(std::path::Component::Normal(only)), None) if only == std::ffi::OsStr::new(name))
+}
+
 /// What is wrong with fetching `asset`, before anything is fetched: a download is run, so one
 /// from anywhere but this machine needs a SHA-256 named in advance.
 pub fn unchecked(asset: &Asset) -> Option<String> {
@@ -717,6 +750,11 @@ pub fn unchecked(asset: &Asset) -> Option<String> {
 }
 
 pub fn fetch(asset: &Asset, dir: &Path) -> Result<(PathBuf, String), String> {
+    // A path for a name would be staged outside `dir`: an absolute one names the source itself, which the copy would
+    // be made over and the install would then remove as its fetched file.
+    if !names_one_file(&asset.name) {
+        return Err(format!("{:?} is not a file's name: what is fetched from {} is staged as one file of the install's own directory", asset.name, asset.url));
+    }
     if let Some(why) = unchecked(asset) {
         return Err(why);
     }
@@ -1385,6 +1423,85 @@ mod tests {
         let left: Vec<String> = std::fs::read_dir(&stage).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
         assert_eq!(left, ["lib"], "nothing of the fetch is left behind");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_source_is_named_by_its_file_as_its_system_reads_a_path() {
+        let bundle = "basert-engine-windows-x64-rocm-0.6.0.tar.gz";
+        // On Windows: under a drive, relative, with either separator or both, on a share, on a drive with no directory.
+        for src in [
+            format!(r"C:\Downloads\{bundle}"),
+            format!(r".\files\{bundle}"),
+            format!("C:/Downloads/{bundle}"),
+            format!(r"C:\Downloads/mixed\{bundle}"),
+            format!(r"\\server\share\{bundle}"),
+            format!("C:{bundle}"),
+            format!(r"file://C:\Downloads\{bundle}"),
+            bundle.to_string(),
+        ] {
+            assert_eq!(source_name(&src, true), bundle, "{src}");
+        }
+        // A URL is split at `/` alone, on either system.
+        assert_eq!(source_name(&format!(r"https://mirror/a\b/{bundle}"), true), bundle);
+        assert_eq!(source_name(&format!("https://mirror/dir/{bundle}"), false), bundle);
+        // Elsewhere a backslash and a colon are characters of a file's name.
+        assert_eq!(source_name(&format!("/x/{bundle}"), false), bundle);
+        assert_eq!(source_name(r"/x/odd\name.tar.gz", false), r"odd\name.tar.gz");
+        assert_eq!(source_name("/x/C:name.tar.gz", false), "C:name.tar.gz");
+    }
+
+    #[test]
+    fn a_fetched_file_is_staged_under_its_name_and_never_over_its_source() {
+        let dir = std::env::temp_dir().join(format!("superfluid-kit-fetch-name-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (downloads, staging) = (dir.join("downloads"), dir.join("staging"));
+        std::fs::create_dir_all(&downloads).unwrap();
+        std::fs::create_dir_all(&staging).unwrap();
+        let src = downloads.join("bundle.tar.gz");
+        std::fs::write(&src, b"engine").unwrap();
+        let named = |name: &str| Asset { name: name.into(), url: src.display().to_string(), sha256: None, size: None };
+        // A file's name: copied into staging, the source as it was.
+        let (dest, _) = fetch(&named("bundle.tar.gz"), &staging).unwrap();
+        assert_eq!(dest, staging.join("bundle.tar.gz"));
+        assert_eq!(std::fs::read(&dest).unwrap(), b"engine");
+        assert_eq!(std::fs::read(&src).unwrap(), b"engine");
+        // A path for a name would be joined onto staging, where an absolute one is the source itself: the copy would
+        // be made over the source, which the install then removes as its fetched file.
+        for name in [src.display().to_string(), "sub/bundle.tar.gz".to_string(), "../bundle.tar.gz".to_string(), "..".to_string(), String::new()] {
+            let e = fetch(&named(&name), &staging).unwrap_err();
+            assert!(e.contains("is not a file's name"), "{name:?}: {e}");
+            assert_eq!(std::fs::read(&src).unwrap(), b"engine", "{name:?}: the source is as it was");
+        }
+        let left: Vec<String> = std::fs::read_dir(&staging).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+        assert_eq!(left, ["bundle.tar.gz"], "nothing is staged for a refused name");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn windows_is_read_from_its_system_directory_and_the_hip_sdks() {
+        let root = std::env::temp_dir().join(format!("superfluid-kit-windows-host-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (system32, program_files) = (root.join("System32"), root.join("Program Files"));
+        std::fs::create_dir_all(&system32).unwrap();
+        let windows = || Host { os: "windows".into(), arch: "x64".into(), ..Host::default() };
+        let read = || windows_host(windows(), &system32, &program_files, None, &[]);
+        assert_eq!(read(), windows(), "no driver of any kind");
+        // AMD's display driver: its HIP runtime and the Vulkan loader. It is not a ROCm install, which is what
+        // `rocm` says of a host and what llama.cpp's ROCm build is chosen by.
+        std::fs::write(system32.join("amdhip64_7.dll"), "x").unwrap();
+        std::fs::write(system32.join("vulkan-1.dll"), "x").unwrap();
+        let driver = read();
+        assert!(driver.hip_driver && driver.vulkan && !driver.rocm, "{driver:?}");
+        assert!(driver.rocm_runtimes.is_empty() && driver.amd_gpus.is_empty(), "no SDK, so no hipInfo to name the GPU: {driver:?}");
+        assert_eq!(driver.describe(), "Windows x64, Vulkan");
+        // The HIP SDK beside it.
+        let bin = program_files.join("AMD").join("ROCm").join("7.2").join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::write(bin.join("hipblaslt.dll"), "x").unwrap();
+        let sdk = read();
+        assert!(sdk.hip_driver && !sdk.rocm && sdk.rocm_runtimes == ["7.2"], "{sdk:?}");
+        assert_eq!(sdk.to_json()["hip_driver"], true);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
