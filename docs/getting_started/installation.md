@@ -8,7 +8,7 @@ Superfluid is one daemon binary plus a worker per runtime. The runtimes themselv
 |---|---|---|---|
 | macOS, Apple silicon | Metal | yes | Metal |
 | macOS, Intel | CPU | no | no |
-| Linux x86-64 | CUDA, ROCm, Vulkan or CPU | no | ROCm (AMD Strix Halo or Strix Point GPU, ROCm 10) |
+| Linux x86-64 | CUDA, ROCm, Vulkan or CPU | no | ROCm (AMD Strix Halo or Strix Point GPU; a baseRT before 0.6.1 also needs AMD's ROCm 10 installed) |
 | Linux arm64 | CUDA, Vulkan or CPU | no | CUDA (NVIDIA GPU) |
 | Windows x86-64 | CUDA, Vulkan or CPU; ROCm by name | no | ROCm (AMD Strix Halo or Strix Point GPU, AMD's HIP SDK 7.2; baseRT 0.6.0 or later) |
 
