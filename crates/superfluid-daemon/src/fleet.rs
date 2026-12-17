@@ -1077,6 +1077,8 @@ impl FleetHead {
         let mut done = false;
         let mut cancel_sent = false;
         let deadline = self.wall_deadline(max_wall_ms);
+        // Asked for log-probabilities, the node's tokens go on only once theirs have (LogprobGate).
+        let mut gate = LogprobGate::new(opts.is_some_and(|a| a.opts.top_logprobs.is_some()));
         while !done {
             if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
                 return Err(superfluid_linkf::LinkFError::TimedOut.into());
@@ -1097,17 +1099,24 @@ impl FleetHead {
                 let m: linkf::TokenEventsMsg = postcard::from_bytes(&frame.payload)?;
                 for ev in &m.events {
                     if ev.session_id == session_id && ev.generation_id == generation_id {
-                        match &ev.payload {
+                        let go = match &ev.payload {
                             TokenEventPayload::Tokens(t) => {
                                 tokens.extend_from_slice(t);
-                                on_tokens(t);
+                                gate.tokens(t)
                             }
-                            TokenEventPayload::Logprobs(items) => on_logprobs(items),
+                            TokenEventPayload::Logprobs(items) => {
+                                on_logprobs(items);
+                                gate.logprobs(items.len())
+                            }
                             TokenEventPayload::Finish { reason } => {
                                 finish = *reason;
                                 done = true;
+                                gate.finish()
                             }
-                            _ => {}
+                            _ => Vec::new(),
+                        };
+                        if !go.is_empty() {
+                            on_tokens(&go);
                         }
                     }
                 }
@@ -1348,9 +1357,80 @@ impl PipelineFleet {
     }
 }
 
+/// A node's tokens and their log-probabilities come as separate events, and their order on the link isn't fixed: the
+/// node sends log-probabilities as the engine has them and batches its tokens, so a batch of tokens can come before
+/// the log-probabilities of its own. A response takes one log-probability from the front of its queue for each token
+/// it commits, so a token that went on first got none, and the ones that came after it were dropped or went to the
+/// wrong tokens. With log-probabilities asked for, a token goes on only once its own has come (they come in the
+/// tokens' order); the node sends them all before the finish, which passes on whatever is still held.
+struct LogprobGate {
+    on: bool,
+    held: Vec<u32>,
+    /// Log-probabilities that came for tokens not yet passed on.
+    ahead: usize,
+}
+
+impl LogprobGate {
+    fn new(on: bool) -> LogprobGate {
+        LogprobGate { on, held: Vec::new(), ahead: 0 }
+    }
+
+    /// Tokens that came: the ones that go on now.
+    fn tokens(&mut self, t: &[u32]) -> Vec<u32> {
+        if !self.on {
+            return t.to_vec();
+        }
+        self.held.extend_from_slice(t);
+        self.release()
+    }
+
+    /// `n` log-probabilities that came (and went on): the held tokens they cover, to go on now.
+    fn logprobs(&mut self, n: usize) -> Vec<u32> {
+        if !self.on {
+            return Vec::new();
+        }
+        self.ahead += n;
+        self.release()
+    }
+
+    /// The generation finished: whatever is still held.
+    fn finish(&mut self) -> Vec<u32> {
+        std::mem::take(&mut self.held)
+    }
+
+    fn release(&mut self) -> Vec<u32> {
+        let n = self.ahead.min(self.held.len());
+        self.ahead -= n;
+        self.held.drain(..n).collect()
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{Encoded, ENCODED_TOKENS};
+    use super::{Encoded, LogprobGate, ENCODED_TOKENS};
+
+    #[test]
+    fn tokens_that_come_before_their_logprobs_wait_for_them_and_the_finish_passes_on_the_rest() {
+        // As the fleet head test saw it on a busy runner: a batch of tokens, then its log-probabilities.
+        let mut g = LogprobGate::new(true);
+        assert_eq!(g.tokens(&[1, 2, 3, 4]), Vec::<u32>::new());
+        assert_eq!(g.logprobs(2), vec![1, 2]);
+        assert_eq!(g.logprobs(2), vec![3, 4]);
+        // Log-probabilities first, as on an idle node: the tokens go on as they come.
+        assert_eq!(g.logprobs(3), Vec::<u32>::new());
+        assert_eq!(g.tokens(&[5, 6]), vec![5, 6]);
+        assert_eq!(g.tokens(&[7, 8]), vec![7]);
+        assert_eq!(g.finish(), vec![8]);
+        assert_eq!(g.finish(), Vec::<u32>::new());
+    }
+
+    #[test]
+    fn without_logprobs_asked_for_tokens_go_on_as_they_come() {
+        let mut g = LogprobGate::new(false);
+        assert_eq!(g.tokens(&[1, 2]), vec![1, 2]);
+        assert_eq!(g.logprobs(5), Vec::<u32>::new());
+        assert_eq!(g.finish(), Vec::<u32>::new());
+    }
 
     #[test]
     fn text_encoded_before_is_answered_and_the_least_used_goes_first() {
