@@ -111,13 +111,25 @@ if [ -n "$basert" ] && [ -z "${SUPERFLUID_NO_BASERT:-}" ]; then
   # --from), and its name would not show the change. `runtime versions --json`
   # names the default install, or null with none; sed and grep read it, as
   # neither jq nor python has to be here. A release from before `runtime
-  # versions` exits 2 with its usage and installs the engine as it always has.
+  # versions` exits 2 with its usage and cannot be asked: the installs are read
+  # where every release keeps them, a folder each with its runtime.json under
+  # runtimes/basert in superfluid's home, `current` linking to the default.
   # Any other answer leaves the engine alone: it does not say there is none.
   status=0
   listed="$("$PREFIX/bin/superfluid" runtime versions basert --json 2>/dev/null)" || status=$?
   have=""
   if [ "$status" -eq 0 ]; then
     have="$(printf '%s\n' "$listed" | sed -n 's/.*"default": *"\([^"]*\)".*/\1/p' | head -n 1)"
+  elif [ "$status" -eq 2 ]; then
+    installs="${SUPERFLUID_HOME:-$HOME/.superfluid}/runtimes/basert"
+    if [ -e "$installs/current/runtime.json" ]; then
+      have="$(cd -P "$installs/current" 2>/dev/null && basename "$PWD")" || have=""
+    fi
+    if [ -z "$have" ]; then
+      for manifest in "$installs"/*/runtime.json; do
+        if [ -e "$manifest" ]; then have="$(basename "$(dirname "$manifest")")"; break; fi
+      done
+    fi
   fi
   if [ -n "$have" ]; then
     say "the baseRT engine is installed already ($have) and stays as it is; superfluid runtime update basert installs a newer one"

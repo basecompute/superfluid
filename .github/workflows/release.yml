@@ -189,6 +189,7 @@ jobs:
       # install basert --from` leaves it, with a file the published engine
       # lacks. On x86-64 the script tries the engine only with an AMD GPU,
       # which a runner has none of: a file of its device's name stands in.
+      # The same holds with a release too old to say what is installed.
       - name: Install the release with scripts/install.sh beside an installed baseRT engine
         if: runner.os != 'Windows'
         shell: bash
@@ -224,6 +225,39 @@ jobs:
             # Nothing was installed over it, nor tried.
             if grep -q 'installing basert\|was not installed' <<< "$said"; then echo "::error::$shell: the installed engine was not left alone"; exit 1; fi
             test "$(cat "$mine/marker")" = mine
+          done
+          # A release from before `runtime versions` (0.1.2 and older) cannot be asked, and the script reads
+          # the installs from their folders. None is built here, so a superfluid of a few lines stands in for
+          # one: it has no `self`, exits 2 at `runtime versions` as 0.1.2 does, and its `runtime install
+          # basert` leaves an install. With an empty home the engine goes in; beside one, it stays.
+          legacy="$RUNNER_TEMP/legacy"
+          name="${{ steps.pack.outputs.name }}"
+          mkdir -p "$legacy/$name/bin" "$legacy/$name/libexec/superfluid"
+          printf '%s\n' '#!/bin/sh' 'theirs="$SUPERFLUID_HOME/runtimes/basert/0.3.0-legacy"' 'case "$1 ${2:-}" in' \
+            '  "--version ") echo "superfluid 0.1.2" ;;' \
+            '  "runtime install") echo "superfluid: installing basert"; rm -rf "$theirs"; mkdir -p "$theirs"; echo "{}" > "$theirs/runtime.json" ;;' \
+            '  *) echo "Usage: superfluid ..." >&2; exit 2 ;;' \
+            'esac' > "$legacy/$name/bin/superfluid"
+          : > "$legacy/$name/libexec/superfluid/superfluid-worker-basert"
+          tar -C "$legacy" -czf "$legacy/$name.tar.gz" "$name"
+          if command -v shasum >/dev/null 2>&1; then sum="shasum -a 256"; else sum=sha256sum; fi
+          (cd "$legacy" && $sum "$name.tar.gz" > "$name.tar.gz.sha256")
+          for shell in sh dash; do
+            export SUPERFLUID_PREFIX="$RUNNER_TEMP/legacy-installed-$shell" SUPERFLUID_HOME="$RUNNER_TEMP/legacy-home-$shell"
+            theirs="$SUPERFLUID_HOME/runtimes/basert/0.3.0-legacy"
+            said="$(DIST="$legacy" PATH="$stub:$PATH" "$shell" scripts/install.sh 2>&1)" || { echo "$said"; echo "::error::$shell: the install of a release from before runtime versions failed"; exit 1; }
+            echo "$said"
+            grep -q 'installed superfluid 0.1.2' <<< "$said"
+            grep -q 'installing basert' <<< "$said"
+            test -f "$theirs/runtime.json"
+            echo mine > "$theirs/marker"
+            # The second shell finds the default by its link, as a release leaves it; the first by its folder.
+            if [ "$shell" = dash ]; then ln -s 0.3.0-legacy "$SUPERFLUID_HOME/runtimes/basert/current"; fi
+            said="$(DIST="$legacy" PATH="$stub:$PATH" "$shell" scripts/install.sh 2>&1)" || { echo "$said"; echo "::error::$shell: the install failed beside an installed engine"; exit 1; }
+            echo "$said"
+            grep -q 'the baseRT engine is installed already (0.3.0-legacy)' <<< "$said"
+            if grep -q 'installing basert\|was not installed' <<< "$said"; then echo "::error::$shell: the installed engine was not left alone by a release from before runtime versions"; exit 1; fi
+            test "$(cat "$theirs/marker")" = mine
           done
 
       # The tarball installs with the script a user runs, in the PowerShell
