@@ -11,8 +11,9 @@
 #
 # Nothing runs as root. The release goes under $SUPERFLUID_HOME/versions, linked
 # from $SUPERFLUID_PREFIX/bin, so `superfluid self update` can install the next
-# one beside it. The baseRT engine is installed where it runs; llama.cpp and
-# MLX install themselves the first time a model needs them.
+# one beside it. The baseRT engine is installed where it runs, and one that is
+# installed already is left as it is; llama.cpp and MLX install themselves the
+# first time a model needs them.
 set -eu
 
 REPO="basecompute/superfluid"
@@ -105,8 +106,27 @@ case "$target" in
   x86_64-unknown-linux-gnu) if [ -e /dev/kfd ]; then basert=1; fi ;;
 esac
 if [ -n "$basert" ] && [ -z "${SUPERFLUID_NO_BASERT:-}" ]; then
-  "$PREFIX/bin/superfluid" runtime install basert \
-    || say "the baseRT engine was not installed; .base bundles need it (superfluid runtime install basert), GGUF and MLX models do not"
+  # An engine that is installed stays as it is. Installing again would replace
+  # the one of the same name, which may be a build of your own (runtime install
+  # --from), and its name would not show the change. `runtime versions --json`
+  # names the default install, or null with none; sed and grep read it, as
+  # neither jq nor python has to be here. A release from before `runtime
+  # versions` exits 2 with its usage and installs the engine as it always has.
+  # Any other answer leaves the engine alone: it does not say there is none.
+  status=0
+  listed="$("$PREFIX/bin/superfluid" runtime versions basert --json 2>/dev/null)" || status=$?
+  have=""
+  if [ "$status" -eq 0 ]; then
+    have="$(printf '%s\n' "$listed" | sed -n 's/.*"default": *"\([^"]*\)".*/\1/p' | head -n 1)"
+  fi
+  if [ -n "$have" ]; then
+    say "the baseRT engine is installed already ($have) and stays as it is; superfluid runtime update basert installs a newer one"
+  elif [ "$status" -eq 2 ] || { [ "$status" -eq 0 ] && printf '%s\n' "$listed" | grep -q '"default": *null'; }; then
+    "$PREFIX/bin/superfluid" runtime install basert \
+      || say "the baseRT engine was not installed; .base bundles need it (superfluid runtime install basert), GGUF and MLX models do not"
+  else
+    say "superfluid runtime versions basert did not say whether a baseRT engine is installed, so none was; .base bundles need one (superfluid runtime install basert), GGUF and MLX models do not"
+  fi
 fi
 case ":$PATH:" in
   *":$PREFIX/bin:"*) ;;
