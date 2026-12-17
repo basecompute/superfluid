@@ -920,7 +920,7 @@ pub fn run(args: &[String], embedding: &Embedding) {
     eprintln!("superfluid: runtime {} serves {} ({})", runtime.id.name(), model.display(), describe_worker(&runtime));
     engine.export_spec_env();
     let directive = speculation_for(speculate.as_deref(), &runtime.static_capabilities(), &model, runtime.id.name());
-    let speculate_auto = directive.map(str::trim) == Some("auto");
+    let speculate_auto = asks_auto(speculate.as_deref(), runtime.id.name());
     let resolved = directive.map(|d| {
         let pull = auto_drafter_pull(&catalog, runtime.id, &model);
         let pull = (!pull_flags.offline).then_some(&pull as &dyn Fn(&str));
@@ -2145,6 +2145,14 @@ pub(crate) fn speculate_directive<'a>(named: Option<&'a str>, runtime: &str) -> 
     }
 }
 
+/// Whether the `--speculate` named (None: not named; see speculate_directive) leaves the strategy to `auto`, so a
+/// strategy the engine refuses is passed over for the next one, or for plain decoding, rather than failing the
+/// serve. Asked of the directive as named, not as speculation_for settles it: on llama.cpp `auto` settles to
+/// prompt-lookup, which is still auto's pick (llama.cpp's engine on Windows refuses it, and the serve stopped).
+pub(crate) fn asks_auto(named: Option<&str>, runtime: &str) -> bool {
+    speculate_directive(named, runtime).map(str::trim) == Some("auto")
+}
+
 /// Whether `runtime` (a runtime id, pinned to an installation or not) is the baseRT runtime.
 fn is_basert(runtime: &str) -> bool {
     RuntimeId::new(runtime).base().name() == "basert"
@@ -2284,7 +2292,7 @@ fn build_loaded_daemon(
                 superfluid_daemon::pressure::PressureConfig::None
             },
             speculate: speculate_first,
-            speculate_auto: directive.map(str::trim) == Some("auto"),
+            speculate_auto: asks_auto(cfg.speculate.as_deref(), runtime.id.name()),
             speculate_fallbacks: speculate_ranked,
             speculation: cfg.speculation.clone(),
             media_dir: Some(mdir.join("media")),
@@ -2398,6 +2406,11 @@ mod tests {
         assert_eq!(speculation_for(None, &caps, m, pinned("basert@0.5.0-metal")), Some("auto"));
         assert_eq!(speculation_for(Some("auto"), &caps, m, pinned("basert@0.5.0-metal")), Some("auto"));
         assert_eq!(speculation_for(Some("auto"), &caps, m, pinned("llamacpp@b12408")), Some("prompt-lookup"));
+        // auto's prompt-lookup on llama.cpp is still auto's pick: a refusal falls back, as for baseRT's drafters.
+        assert!(asks_auto(Some("auto"), "llamacpp") && asks_auto(Some(" auto "), pinned("llamacpp@b12408")));
+        assert!(asks_auto(None, "basert") && asks_auto(Some("auto"), "basert"));
+        assert!(!asks_auto(None, "llamacpp") && !asks_auto(Some("off"), "basert"));
+        assert!(!asks_auto(Some("prompt-lookup"), "llamacpp") && !asks_auto(Some("dflash:/m/d"), "basert"));
     }
 
     #[test]

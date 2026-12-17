@@ -68,6 +68,11 @@ const ROCM_GPUS: [&str; 2] = ["gfx1151", "gfx1150"];
 /// The ROCm release the ROCm engine is linked against, which it finds at `/opt/rocm/core-<version>`.
 const ROCM_RUNTIME: &str = "10.0";
 
+/// The first baseRT whose Linux ROCm bundle carries that runtime in `rocm/lib` beside the engine (the HIP runtime,
+/// hipBLAS, hipBLASLt and rocBLAS with their kernels for both Strix GPUs, and what they load), which the engine looks
+/// in first: from it a Linux machine needs only the amdgpu kernel driver, not AMD's ROCm packages.
+const ROCM_BUNDLED_FROM: &str = "0.6.1";
+
 /// The HIP SDK release the Windows engine is linked against. From 0.6.0 its bundle carries the SDK's hipBLAS, hipBLASLt
 /// and rocBLAS beside the engine, so the machine needs only AMD's display driver (the HIP runtime); the engine loads
 /// them from an SDK only when `BASERT_HIP_SDK` names one.
@@ -209,15 +214,18 @@ fn windows_sdk_missing(host: &Host) -> Option<String> {
     }
 }
 
-/// What a release's engine needs here beyond itself: for the ROCm engine, AMD's ROCm runtime where it was linked to find it.
-fn runtime_missing(host: &Host, backend: &str) -> Option<String> {
+/// What a release's engine needs here beyond itself: for the ROCm engine of a Linux release before ROCM_BUNDLED_FROM,
+/// AMD's ROCm runtime where it was linked to find it.
+fn runtime_missing(host: &Host, backend: &str, version: &str) -> Option<String> {
     if backend == "rocm" && host.os == "windows" {
         return windows_sdk_missing(host);
     }
-    (backend == "rocm" && !host.rocm_runtimes.iter().any(|v| v == ROCM_RUNTIME)).then(|| {
+    let bundled = version_key(version) >= version_key(ROCM_BUNDLED_FROM);
+    (backend == "rocm" && !bundled && !host.rocm_runtimes.iter().any(|v| v == ROCM_RUNTIME)).then(|| {
         format!(
             "baseRT's ROCm engine runs on AMD's ROCm {ROCM_RUNTIME} runtime, which it finds at /opt/rocm/core-{ROCM_RUNTIME}, and this is {}: \
-             install ROCm {ROCM_RUNTIME} (AMD's amdrocm packages, with the BLAS kernels for this GPU), then `superfluid runtime install basert` again",
+             install ROCm {ROCM_RUNTIME} (AMD's amdrocm packages, with the BLAS kernels for this GPU), then `superfluid runtime install basert` again, \
+             or install baseRT {ROCM_BUNDLED_FROM} or later, whose bundle carries that runtime",
             host.describe()
         )
     })
@@ -372,10 +380,6 @@ pub fn plan_with(req: &Request, host: &Host, pins: &[Pin], releases: &Value) -> 
             extra: Value::Null,
         }]);
     }
-    // A bundle named with --from may be built against another ROCm; a release's engine is not.
-    if let Some(why) = runtime_missing(host, backend) {
-        return Err(why);
-    }
     let prerelease: Vec<String> = releases
         .as_array()
         .into_iter()
@@ -458,6 +462,11 @@ pub fn plan_with(req: &Request, host: &Host, pins: &[Pin], releases: &Value) -> 
             (version, found.1, asset)
         }
     };
+    // A bundle named with --from may be built against another ROCm, or carry its own; a release's engine is known by
+    // its version.
+    if let Some(why) = runtime_missing(host, backend, &version) {
+        return Err(why);
+    }
     Ok(vec![Plan {
         id: "basert".into(),
         install: format!("{version}-{backend}"),
@@ -733,6 +742,21 @@ mod tests {
             let p = &plan_with(&from, &without, &pinned, &Value::Null).unwrap()[0];
             assert_eq!((p.install.as_str(), p.assets[0].sha256.as_deref()), ("0.5.0-rocm", Some("ef")));
         }
+        // From 0.6.1 the bundle carries ROCm's runtime: the newest release installs without it, and a named older one
+        // is still refused.
+        let carried = "0.6.1";
+        let bundled = format!("basert-engine-linux-x64-rocm-{carried}.tar.gz");
+        let mut newer = release(carried, Some(same));
+        newer["assets"].as_array_mut().unwrap().push(json!({"name": bundled, "size": 186, "digest": "sha256:aa",
+            "browser_download_url": format!("https://github.com/basecompute/baseRT/releases/download/v{carried}/{bundled}")}));
+        let both = json!([newer, releases[0].clone()]);
+        let bare = Host { rocm: false, rocm_runtimes: vec![], ..strix("gfx1151") };
+        let p = &plan_with(&Request::default(), &bare, &[], &both).unwrap()[0];
+        assert_eq!((p.version.as_str(), p.assets[0].name.as_str()), (carried, bundled.as_str()), "no ROCm installed");
+        assert_eq!(p.why, "Linux x64, AMD gfx1151: baseRT's ROCm engine");
+        let older = Request { version: Some(v.into()), ..Request::default() };
+        let e = plan_with(&older, &bare, &[], &both).unwrap_err();
+        assert!(e.contains("/opt/rocm/core-10.0") && e.contains("or install baseRT 0.6.1 or later"), "{e}");
         // Another AMD GPU, or none: refused, naming the ones there is an engine for.
         for gpus in [vec!["gfx1100".to_string()], vec![]] {
             let other = Host { amd_gpus: gpus, ..strix("gfx1151") };
@@ -859,7 +883,7 @@ mod tests {
     fn the_windows_engine_needs_no_hip_sdk() {
         // The bundle carries hipBLAS, hipBLASLt and rocBLAS: no SDK, another release, or the one it was built with.
         for sdks in [&[][..], &["6.4"], &["7.2"]] {
-            assert_eq!(runtime_missing(&windows_strix("gfx1151", sdks), "rocm"), None, "{sdks:?}");
+            assert_eq!(runtime_missing(&windows_strix("gfx1151", sdks), "rocm", "0.6.0"), None, "{sdks:?}");
         }
     }
 
