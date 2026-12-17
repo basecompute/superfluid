@@ -10,7 +10,7 @@ Superfluid is one daemon binary plus a worker per runtime. The runtimes themselv
 | macOS, Intel | CPU | no | no |
 | Linux x86-64 | CUDA, ROCm, Vulkan or CPU | no | ROCm (AMD Strix Halo or Strix Point GPU; a baseRT before 0.6.1 also needs AMD's ROCm 10 installed) |
 | Linux arm64 | CUDA, Vulkan or CPU | no | CUDA (NVIDIA GPU) |
-| Windows x86-64 | CUDA, Vulkan or CPU; ROCm by name | no | ROCm (AMD Strix Halo or Strix Point GPU, AMD's HIP SDK 7.2; baseRT 0.6.0 or later) |
+| Windows x86-64 | CUDA, Vulkan or CPU; ROCm by name | no | ROCm (AMD Strix Halo or Strix Point GPU, AMD's display driver; baseRT 0.6.0 or later) |
 
 Windows is new: it serves GGUF models through llama.cpp and, on an AMD Strix GPU, baseRT models, from a release of its own or a source build ([Windows](#windows) below).
 
@@ -59,7 +59,7 @@ The first builds `superfluid`, `superfluid-workerd` and `superfluid-noded` from 
 
 `cargo install` places programs and nothing else, so it brings neither the llama.cpp nor the MLX runtime within reach. `superfluid runtime install <id>` looks for the adapter's worker beside `superfluid` and in a release's `libexec/superfluid`, and says so when there is none. `cargo install superfluid-adapter-llamacpp` puts llama.cpp's worker there, and the install then stops for the tokenizer library (`libsuperfluid_tokenizer_llamacpp`), which is a library and so nothing `cargo install` builds. For those two runtimes take a release, or [build from source](#build-from-source).
 
-On Windows the two lines build with the MSVC toolchain, and what they build serves baseRT models only, on an AMD Strix GPU with the HIP SDK ([Windows](#windows)). `cargo install superfluid --features llamacpp,tui` builds the daemon a Windows release carries, with llama.cpp's adapter beside baseRT's, and for llama.cpp it meets the same two wants as elsewhere, the second of which (`superfluid_tokenizer_llamacpp.dll`) no `cargo install` answers. Programs installed this way also load the Visual C++ runtime (`vcruntime140.dll`) from the system, where a release links it in: the setting is in the repository's cargo configuration, and cargo reads none from a crate it installs. Take the release ([Windows](#windows)), or build from source there.
+On Windows the two lines build with the MSVC toolchain, and what they build serves baseRT models only, on an AMD Strix GPU with AMD's display driver ([Windows](#windows)). `cargo install superfluid --features llamacpp,tui` builds the daemon a Windows release carries, with llama.cpp's adapter beside baseRT's, and for llama.cpp it meets the same two wants as elsewhere, the second of which (`superfluid_tokenizer_llamacpp.dll`) no `cargo install` answers. Programs installed this way also load the Visual C++ runtime (`vcruntime140.dll`) from the system, where a release links it in: the setting is in the repository's cargo configuration, and cargo reads none from a crate it installs. Take the release ([Windows](#windows)), or build from source there.
 
 ## Build from source
 
@@ -107,7 +107,7 @@ SUPERFLUID_WORKER_MLX=target/adapters/superfluid-worker-mlx superfluid runtime i
 
 ### Windows
 
-Windows 10 1803 or later, x86-64. Superfluid serves GGUF models through llama.cpp there, and baseRT models on an AMD Strix Halo or Strix Point GPU with baseRT 0.6.0 or later: its Windows engine needs AMD's display driver and AMD's HIP SDK 7.2 for Windows, whose hipBLAS and hipBLASLt it loads (`superfluid runtime install basert` says when the SDK is missing). MLX has no Windows engine.
+Windows 10 1803 or later, x86-64. Superfluid serves GGUF models through llama.cpp there, and baseRT models on an AMD Strix Halo or Strix Point GPU with baseRT 0.6.0 or later: its Windows engine needs only AMD's display driver ([AMD Software: Adrenalin Edition](https://www.amd.com/en/support)), and `superfluid runtime install basert` says when it is missing. The engine's bundle carries the hipBLAS and hipBLASLt it loads, so AMD's HIP SDK is not needed; to use a HIP SDK 7.2 of your own instead, set `BASERT_HIP_SDK` to it. MLX has no Windows engine.
 
 A release, in PowerShell:
 
