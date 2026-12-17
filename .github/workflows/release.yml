@@ -206,6 +206,50 @@ jobs:
           # Its status is the program's own.
           if "$installed" no-such-command 2>/dev/null; then echo "::error::the launcher lost the program's status"; exit 1; fi
 
+      # The script installs the baseRT engine only where AMD's display driver is, and a runner has none: a file
+      # of its HIP runtime's name stands in for it. superfluid finds no AMD GPU and refuses the engine, which
+      # the install must survive, with a status of 0, also where the caller has PowerShell 7.4 make an error of
+      # a command's status. An engine that is installed must be left as it is.
+      - name: Install with scripts/install.ps1 where AMD's display driver is
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          export SUPERFLUID_RELEASE_URL="file:///$(cygpath -m "$PWD/dist")"
+          export SUPERFLUID_PREFIX="$(cygpath -w "$RUNNER_TEMP/sf-installed")" SUPERFLUID_NO_PATH=1
+          export SUPERFLUID_HOME="$(cygpath -w "$RUNNER_TEMP/sf-home")" SUPERFLUID_NO_UPDATE_CHECK=1
+          hip="$(cygpath -u "$SYSTEMROOT")/System32/amdhip64_7.dll"
+          mine="$RUNNER_TEMP/sf-home/runtimes/basert/0.6.0-rocm"
+          if [ -e "$hip" ]; then echo "::error::$hip is here: this runner has AMD's display driver"; exit 1; fi
+          trap 'rm -rf "$hip" "$mine"' EXIT
+          echo stand-in > "$hip"
+          # The script as `irm | iex` runs it, in a session whose own settings it inherits; its status is the session's.
+          install() {
+            "$1" -NoProfile -ExecutionPolicy Bypass -Command \
+              "\$PSNativeCommandUseErrorActionPreference = \$$2; try { & scripts/install.ps1 } catch { Write-Host \$_; exit 3 }; exit \$LASTEXITCODE" 2>&1
+          }
+          for shell in powershell pwsh; do
+            for native in false true; do
+              said="$(install "$shell" "$native")" || { echo "$said"; echo "::error::$shell: a refused engine failed the install"; exit 1; }
+              echo "$said"
+              grep -q 'the baseRT engine was not installed' <<< "$said"
+              grep -q 'get started: superfluid serve unsloth/' <<< "$said"
+            done
+          done
+          # An install as `superfluid runtime install basert --from` leaves one, with a file the published engine lacks.
+          mkdir -p "$mine/bin"
+          echo '{"id": "basert", "install": "0.6.0-rocm", "version": "0.6.0", "backend": "rocm", "worker": "bin/superfluid-worker-basert.exe", "tested": false}' > "$mine/runtime.json"
+          echo mine > "$mine/marker"
+          for shell in powershell pwsh; do
+            said="$(install "$shell" false)" || { echo "$said"; echo "::error::$shell: the install failed beside an installed engine"; exit 1; }
+            echo "$said"
+            grep -q 'the baseRT engine is installed already (0.6.0-rocm)' <<< "$said"
+            grep -q 'get started: superfluid serve basecompute/' <<< "$said"
+            # Nothing was installed over it, nor tried.
+            if grep -q 'installing basert\|was not installed' <<< "$said"; then echo "::error::$shell: the installed engine was not left alone"; exit 1; fi
+            test "$(cat "$mine/marker")" = mine
+          done
+
       # The wheel and the npm packages publish.yml makes of this tarball,
       # installed here as it installs them. That workflow reads a release, and
       # before a tag there is none with a Windows tarball in it, so a pull

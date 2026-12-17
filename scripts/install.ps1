@@ -18,7 +18,7 @@
 # can install the next beside it and `superfluid self use` can go back. A server that is
 # running keeps the version it started with. llama.cpp installs itself the first time a model
 # needs it. Where AMD's display driver is, the baseRT engine is installed too, as install.sh does
-# on Linux with an AMD GPU.
+# on Linux with an AMD GPU; one that is installed already is left as it is.
 & {
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
@@ -99,9 +99,31 @@ try {
   # the install as it is, and GGUF models need no engine.
   $basert = $false
   if (-not $env:SUPERFLUID_NO_BASERT -and (Test-Path (Join-Path $env:SystemRoot 'System32\amdhip64_7.dll'))) {
-    & (Join-Path $bin 'superfluid.exe') runtime install basert
-    if ($LASTEXITCODE -eq 0) { $basert = $true }
-    else { Say 'the baseRT engine was not installed; .base bundles need it (superfluid runtime install basert), GGUF models do not' }
+    $sf = Join-Path $bin 'superfluid.exe'
+    # superfluid is installed by now, and nothing here undoes that: an error does not stop the script, and a
+    # status other than 0 is not made an error, as PowerShell 7.4 makes it where a profile has set
+    # $PSNativeCommandUseErrorActionPreference.
+    $ErrorActionPreference = 'Continue'
+    $PSNativeCommandUseErrorActionPreference = $false
+    try {
+      # An engine that is installed stays as it is. Installing again would replace the one of the same name,
+      # which may be a build of your own (runtime install --from), and its name would not show the change.
+      $listed = & $sf runtime versions basert --json | Out-String
+      if ($LASTEXITCODE -eq 0) {
+        $have = ($listed | ConvertFrom-Json).default
+        if ($have) {
+          Say "the baseRT engine is installed already ($have) and stays as it is; superfluid runtime update basert installs a newer one"
+          $basert = $true
+        } else {
+          & $sf runtime install basert
+          $basert = $LASTEXITCODE -eq 0
+        }
+      }
+    } catch { Say "the baseRT step stopped: $($_.Exception.Message)" }
+    if (-not $basert) { Say 'the baseRT engine was not installed; .base bundles need it (superfluid runtime install basert), GGUF models do not' }
+    $ErrorActionPreference = 'Stop'
+    # The install succeeded whatever became of the engine: the status left for whoever ran this says so.
+    $global:LASTEXITCODE = 0
   }
   if ($basert) { Say 'get started: superfluid serve basecompute/Qwen3.8-27B' }
   else { Say 'get started: superfluid serve unsloth/Qwen3.8-27B-GGUF:UD-Q4_K_M' }
