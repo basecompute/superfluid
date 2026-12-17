@@ -1533,7 +1533,7 @@ fn node_speculation(
             );
         }
     }
-    Ok(NodeSpeculation { ranked, auto: directive.trim() == "auto" })
+    Ok(NodeSpeculation { ranked, auto: crate::serve::asks_auto(named.as_deref(), runtime.id.name()) })
 }
 
 /// A drafter as the sizing charges it: its weights, whether they are a head the model embeds, and

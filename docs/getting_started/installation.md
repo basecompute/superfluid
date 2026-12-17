@@ -8,7 +8,7 @@ Superfluid is one daemon binary plus a worker per runtime. The runtimes themselv
 |---|---|---|---|
 | macOS, Apple silicon | Metal | yes | Metal |
 | macOS, Intel | CPU | no | no |
-| Linux x86-64 | CUDA, ROCm, Vulkan or CPU | no | ROCm (AMD Strix Halo or Strix Point GPU, ROCm 10) |
+| Linux x86-64 | CUDA, ROCm, Vulkan or CPU | no | ROCm (AMD Strix Halo or Strix Point GPU; a baseRT before 0.6.1 also needs AMD's ROCm 10 installed) |
 | Linux arm64 | CUDA, Vulkan or CPU | no | CUDA (NVIDIA GPU) |
 | Windows x86-64 | CUDA, Vulkan or CPU; ROCm by name | no | ROCm (AMD Strix Halo or Strix Point GPU, AMD's display driver; baseRT 0.6.0 or later) |
 
@@ -116,7 +116,7 @@ irm https://basecompute.co/sf/install.ps1 | iex
 superfluid serve unsloth/Qwen3-0.6B-GGUF:Q4_K_M
 ```
 
-The script checks the tarball's SHA-256 and keeps the release under `%USERPROFILE%\.superfluid\versions\<v>`, as on macOS and Linux. An ordinary Windows user may make no symbolic link, so the commands it puts in `%LOCALAPPDATA%\Programs\superfluid\bin` (`superfluid`, `superfluid-workerd`, `superfluid-noded`) are small launchers, each of which runs the current version's program of its own name. It adds that folder to your own `PATH`. Nothing needs an administrator. A command run in a terminal installs a newer release beside this one by itself, as on macOS and Linux, and `superfluid self update` does so at once. `superfluid self use <v>` goes back, and `superfluid self auto-update off` turns automatic updates off; a server that is running keeps the version it started with.
+The script checks the tarball's SHA-256 and keeps the release under `%USERPROFILE%\.superfluid\versions\<v>`, as on macOS and Linux. An ordinary Windows user may make no symbolic link, so the commands it puts in `%LOCALAPPDATA%\Programs\superfluid\bin` (`superfluid`, `superfluid-workerd`, `superfluid-noded`) are small launchers, each of which runs the current version's program of its own name. It adds that folder to your own `PATH`. Where AMD's display driver is (its HIP runtime, `amdhip64_7.dll` in `System32`), it then runs `superfluid runtime install basert`, as `install.sh` does on Linux with an AMD GPU: on an AMD Strix Halo or Strix Point the baseRT engine goes in, and elsewhere superfluid says why not and the install goes on. A baseRT engine that is installed already is left as it is, a build of your own (`runtime install basert --from`) included, when the script is run again; `superfluid runtime update basert` installs a newer one. Nothing needs an administrator. A command run in a terminal installs a newer release beside this one by itself, as on macOS and Linux, and `superfluid self update` does so at once. `superfluid self use <v>` goes back, and `superfluid self auto-update off` turns automatic updates off; a server that is running keeps the version it started with.
 
 The same release comes through npm and PyPI ([above](#homebrew-npm-or-pypi)): `npm install --global @basecompute/superfluid`, or `pipx install superfluid-cli` (`uv tool install`, `pip install`). Such a copy is one release in the package manager's own folder, with no versions beside it, and the package manager updates it.
 
@@ -128,6 +128,7 @@ Nothing else has to be installed first. Superfluid's own programs need no Visual
 | `SUPERFLUID_PREFIX` | `%LOCALAPPDATA%\Programs\superfluid` | where the commands go (its `bin\`) |
 | `SUPERFLUID_HOME` | `%USERPROFILE%\.superfluid` | where releases are kept, side by side (its `versions\`) |
 | `SUPERFLUID_NO_PATH` | unset | set to anything to leave `PATH` as it is |
+| `SUPERFLUID_NO_BASERT` | unset | set to anything to skip installing the baseRT engine |
 | `SUPERFLUID_RELEASE_URL` | GitHub | where the release's files are: a mirror, or a folder (`file:///C:/...`) |
 
 From source, the daemon builds with its default features, as elsewhere (they link baseRT's adapter; the engine is loaded when a model is served), and with llama.cpp and the terminal monitor, as a release's does. The second line builds what sits beside it: the two runtimes' workers, and the library GGUF files are tokenized with.

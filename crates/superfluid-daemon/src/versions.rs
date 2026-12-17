@@ -13,6 +13,9 @@ use crate::runtimes::Catalog;
 pub struct Listing {
     pub id: RuntimeId,
     pub host: String,
+    /// The same machine as facts (`Host::to_json`: OS, GPUs, drivers, runtimes found), for a host program to read
+    /// rather than parse `host`; null from a worker from before it printed them.
+    pub machine: Value,
     /// What the adapter lists, in its order (newest first).
     pub candidates: Vec<Candidate>,
     /// Which versions it does not list install without `--untested`; none when every one needs it.
@@ -31,17 +34,18 @@ pub fn of(catalog: &Catalog, id: RuntimeId) -> Result<Listing, String> {
 
 pub fn of_with(catalog: &Catalog, id: RuntimeId, named: Option<&Path>) -> Result<Listing, String> {
     let id = id.base();
-    let (host, candidates, unlisted) = match (named, crate::linked::get(id)) {
+    let (host, machine, candidates, unlisted) = match (named, crate::linked::get(id)) {
         (Some(worker), _) => asked(worker)?,
         (None, Some(rt)) => {
             let host = Host::detect();
-            (host.describe(), rt.versions(&host), rt.unlisted())
+            (host.describe(), host.to_json(), rt.versions(&host), rt.unlisted())
         }
         (None, None) => asked(&installs::installer(catalog, id)?)?,
     };
     Ok(Listing {
         id,
         host,
+        machine,
         candidates,
         unlisted,
         installs: installs::list(catalog, id),
@@ -50,7 +54,7 @@ pub fn of_with(catalog: &Catalog, id: RuntimeId, named: Option<&Path>) -> Result
     })
 }
 
-fn asked(worker: &Path) -> Result<(String, Vec<Candidate>, Option<Unlisted>), String> {
+fn asked(worker: &Path) -> Result<(String, Value, Vec<Candidate>, Option<Unlisted>), String> {
     let mut cmd = Command::new(worker);
     crate::exec::without_secrets(&mut cmd).arg("versions");
     let out = crate::exec::output_within(&mut cmd, crate::exec::ANSWER_WITHIN)
@@ -66,7 +70,9 @@ fn asked(worker: &Path) -> Result<(String, Vec<Candidate>, Option<Unlisted>), St
     let listed = v["versions"].as_array().ok_or_else(|| format!("{} versions printed no listing", worker.display()))?;
     let candidates = listed.iter().map(Candidate::from_json).collect::<Result<Vec<_>, _>>()?;
     // An adapter from before `unlisted` says nothing of the versions it leaves out: each needs --untested, as then.
-    Ok((v["describe"].as_str().unwrap_or_default().to_string(), candidates, Unlisted::from_json(&v["unlisted"])))
+    // The worker prints the machine's facts as `host` beside `describe`, the line made of them.
+    let machine = if v["host"].is_object() { v["host"].clone() } else { Value::Null };
+    Ok((v["describe"].as_str().unwrap_or_default().to_string(), machine, candidates, Unlisted::from_json(&v["unlisted"])))
 }
 
 /// The versions that install here, newest first (`installable` in `superfluid runtimes --json`).
@@ -210,8 +216,8 @@ impl Listing {
             })
             .collect();
         json!({
-            "id": self.id.name(), "host": self.host, "default": self.default, "pinned": self.pinned, "versions": versions,
-            "unlisted": self.unlisted.as_ref().map(|u| &u.describe),
+            "id": self.id.name(), "host": self.host, "machine": self.machine, "default": self.default, "pinned": self.pinned,
+            "versions": versions, "unlisted": self.unlisted.as_ref().map(|u| &u.describe),
         })
     }
 }
@@ -249,7 +255,7 @@ pub(crate) mod tests {
         dir
     }
 
-    pub(crate) const LISTING: &str = r#"{"describe":"macOS arm64","versions":[
+    pub(crate) const LISTING: &str = r#"{"describe":"macOS arm64","host":{"os":"macos","arch":"arm64","amd_gpus":[]},"versions":[
         {"version":"t2","error":"toyrt t2 publishes no build for macos-arm64"},
         {"version":"t1","plan":{"id":"toyrt","version":"t1","backend":"metal","install":"t1-metal","assets":[{"name":"a.tgz","url":"https://x/a.tgz","sha256":"ab","size":2500000}],"tested":true,"why":"w","extra":{"wheels_size":500000}}}]}"#;
 
@@ -282,6 +288,7 @@ pub(crate) mod tests {
         assert_eq!(lines[1].find("INSTALLED"), lines[3].find("t1-metal (default)"), "aligned: {text}");
         let j = l.json();
         assert_eq!(j["id"], "toyrt");
+        assert_eq!((j["host"].as_str(), j["machine"]["os"].as_str(), j["machine"]["arch"].as_str()), (Some("macOS arm64"), Some("macos"), Some("arm64")));
         assert_eq!(j["versions"][0]["installable"], "toyrt t2 publishes no build for macos-arm64");
         assert_eq!(j["versions"][0]["installed"], json!([]));
         assert_eq!((j["versions"][1]["installable"].as_bool(), j["versions"][1]["install"].as_str()), (Some(true), Some("t1-metal")));
@@ -315,6 +322,7 @@ pub(crate) mod tests {
         for id in crate::linked::ids().into_iter().chain([RuntimeId::new("toyrt")]) {
             let l = of_with(&cat, id, Some(&named)).unwrap();
             assert_eq!((l.host.as_str(), l.candidates.len(), l.candidates[0].version.as_str()), ("here", 1, "n1"), "{}", id.name());
+            assert!(l.json()["machine"].is_null(), "a worker that printed no facts: {}", id.name());
         }
         let _ = std::fs::remove_dir_all(&root);
     }
