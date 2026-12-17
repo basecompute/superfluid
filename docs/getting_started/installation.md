@@ -20,7 +20,7 @@ Windows is new: it serves GGUF models through llama.cpp and, on an AMD Strix GPU
 curl -fsSL https://basecompute.co/sf/install.sh | sh
 ```
 
-Prebuilt tarballs exist for macOS arm64, Linux x86-64 and arm64 (glibc 2.28 or newer: Ubuntu 20.04, Debian 11, RHEL 8 and later) and Windows x86-64, which has an install script of its own ([Windows](#windows)); other platforms build from source. The script checks the tarball's SHA-256 and keeps the release under `~/.superfluid/versions/<v>`. It links `superfluid`, `superfluid-workerd` and `superfluid-noded` from `~/.local/bin` into it. On Apple silicon, Linux arm64 and Linux x86-64 with an AMD GPU it also runs `superfluid runtime install basert`, which installs the baseRT engine under `~/.superfluid/runtimes`.
+Prebuilt tarballs exist for macOS arm64, Linux x86-64 and arm64 (glibc 2.28 or newer: Ubuntu 20.04, Debian 11, RHEL 8 and later) and Windows x86-64, which has an install script of its own ([Windows](#windows)); other platforms build from source. The script checks the tarball's SHA-256 and keeps the release under `~/.superfluid/versions/<v>`. It links `superfluid`, `superfluid-workerd` and `superfluid-noded` from `~/.local/bin` into it. On Apple silicon, Linux arm64 and Linux x86-64 with an AMD GPU it also runs `superfluid runtime install basert`, which installs the baseRT engine under `~/.superfluid/runtimes`. A baseRT engine that is installed already is left as it is, a build of your own (`runtime install basert --from`) included, when the script is run again; `superfluid runtime update basert` installs a newer one.
 
 | variable | default | meaning |
 |---|---|---|
