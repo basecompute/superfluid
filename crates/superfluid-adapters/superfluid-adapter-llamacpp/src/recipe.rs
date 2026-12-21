@@ -133,6 +133,15 @@ fn cuda_version(backend: &str) -> Option<(u32, u32)> {
     Some((major.parse().ok()?, minor.parse().ok()?))
 }
 
+/// The backend `backend` stands for across builds, where llama.cpp renames its archives: a CUDA major (cuda-13.4 and
+/// cuda-13.5 are one), else the name before its first dash (rocm-10.0, sycl-fp16).
+fn family(backend: &str) -> String {
+    match cuda_version(backend) {
+        Some((major, _)) => format!("cuda-{major}"),
+        None => backend.split('-').next().unwrap_or(backend).to_string(),
+    }
+}
+
 fn choose(host: &Host, have: &[&Archive]) -> Vec<(String, String)> {
     let builds: Vec<&str> = have.iter().filter(|a| !a.cudart).map(|a| a.backend.as_str()).collect();
     let has = |b: &str| builds.contains(&b);
@@ -205,8 +214,12 @@ fn beside_tested(version: &str, tested: &[&str]) -> String {
 }
 
 pub fn plan(req: &Request, host: &Host) -> Result<Vec<Plan>, String> {
+    plan_from(req, host, tested())
+}
+
+/// `plan`, from the tested builds `builds` (newest first) rather than the recipe's.
+fn plan_from(req: &Request, host: &Host, builds: Vec<(String, Vec<Archive>)>) -> Result<Vec<Plan>, String> {
     let r = recipe();
-    let builds = tested();
     let platform = host.platform();
     let lists_here = |archives: &[Archive]| archives.iter().any(|a| a.platform == platform);
     // Tested here: a build the recipe lists an archive of for this platform.
@@ -263,10 +276,46 @@ pub fn plan(req: &Request, host: &Host) -> Result<Vec<Plan>, String> {
         // Not listed, or listed for other platforms alone: what its release publishes.
         None => published(&version)?,
     };
-    let here: Vec<&Archive> = archives.iter().filter(|a| a.platform == platform).collect();
-    if here.is_empty() {
+    // Each archive keeps the build it is of: a Windows CUDA runtime's name states none.
+    let in_build = |v: &str, a: &Archive| Archive { version: v.to_string(), ..a.clone() };
+    let mine: Vec<Archive> = archives.iter().filter(|a| a.platform == platform).map(|a| in_build(&version, a)).collect();
+    if mine.is_empty() {
         return Err(format!("llama.cpp {version} publishes no build for {platform}"));
     }
+    // What of one build's archives here this host can install: each build, with the CUDA runtime its release carries
+    // beside it where the system has none of that major. A build without that runtime is not, nor a runtime alone: the
+    // recipe takes a release whose optional archive is missing.
+    let usable = |of: &[Archive]| -> Vec<Archive> {
+        let mut out = Vec::new();
+        for build in of.iter().filter(|a| !a.cudart) {
+            match cuda_version(&build.backend) {
+                Some((major, _)) if host.cuda_runtime != Some(major) => {
+                    if let Some(rt) = of.iter().find(|a| a.cudart && a.backend == build.backend) {
+                        out.extend([build.clone(), rt.clone()]);
+                    }
+                }
+                _ => out.push(build.clone()),
+            }
+        }
+        out
+    };
+    let families = |of: &[Archive]| -> Vec<String> { of.iter().map(|a| family(&a.backend)).collect() };
+    let mut pool = usable(&mine);
+    // A backend the build has nothing usable of here comes, when no version was named, from the newest tested build
+    // that has: llama.cpp turns a release job off at times (Ubuntu's ROCm one from b13489), and a host that build
+    // serves keeps it rather than dropping to the next backend. A CUDA build and its runtime come from one build.
+    if req.version.is_none() {
+        for (v, older) in builds.iter().filter(|(v, a)| version_key(v) < version_key(&version) && lists_here(a)) {
+            let have = families(&pool);
+            let theirs: Vec<Archive> = older.iter().filter(|a| a.platform == platform).map(|a| in_build(v, a)).collect();
+            pool.extend(usable(&theirs).into_iter().filter(|a| !have.contains(&family(&a.backend))));
+        }
+    }
+    // A CUDA build whose runtime its release lacks, where no tested build has both: the build alone, as it always was,
+    // for a runtime installed later to serve.
+    let have = families(&pool);
+    pool.extend(mine.iter().filter(|a| !a.cudart && !have.contains(&family(&a.backend))).cloned());
+    let here: Vec<&Archive> = pool.iter().collect();
     let choices: Vec<(String, String)> = match &req.backend {
         Some(want) => {
             let driver_runs = host.nvidia_major().and_then(cuda_major_for_driver);
@@ -274,16 +323,24 @@ pub fn plan(req: &Request, host: &Host) -> Result<Vec<Plan>, String> {
                 (Some((major, _)), Some(max)) => b == want || major <= max,
                 _ => true,
             };
-            let named: Vec<String> = here
-                .iter()
-                .filter(|a| !a.cudart && (a.backend == *want || a.backend.split('-').next() == Some(want.as_str())))
-                .map(|a| a.backend.clone())
-                .collect();
+            let names = |b: &str| b == want || b.split('-').next() == Some(want.as_str());
+            let named: Vec<String> = here.iter().filter(|a| !a.cudart && names(&a.backend)).map(|a| a.backend.clone()).collect();
             let newest = |of: &[String]| of.iter().max_by_key(|b| cuda_version(b).unwrap_or((0, 0))).cloned();
             let b = newest(&named.iter().filter(|b| within(b)).cloned().collect::<Vec<_>>())
                 .or_else(|| newest(&named))
                 .ok_or_else(|| {
-                    let mut all: Vec<&str> = here.iter().filter(|a| !a.cudart).map(|a| a.backend.as_str()).collect();
+                    // What this release has here, not what the fallback took from older builds: a build of it that is
+                    // left out is one without the CUDA runtime it needs, where no tested build has the pair.
+                    if let Some(b) = mine.iter().find(|a| !a.cudart && names(&a.backend)) {
+                        let major = cuda_version(&b.backend).map(|(major, _)| major).unwrap_or_default();
+                        return format!(
+                            "llama.cpp {version}'s {} build for {platform} needs a CUDA {major} runtime: its release carries \
+                             none, the system has none, and no tested build has the pair. Install one, or pass --version \
+                             {version} to take the build alone",
+                            b.backend
+                        );
+                    }
+                    let mut all: Vec<&str> = mine.iter().filter(|a| !a.cudart).map(|a| a.backend.as_str()).collect();
                     all.sort();
                     format!("llama.cpp {version} has no {want} build for {platform} (it has: {})", all.join(", "))
                 })?;
@@ -296,7 +353,7 @@ pub fn plan(req: &Request, host: &Host) -> Result<Vec<Plan>, String> {
     }
     let asset = |a: &Archive| Asset {
         name: a.name.clone(),
-        url: release_url(&r, &version, &a.name),
+        url: release_url(&r, &a.version, &a.name),
         sha256: a.sha256.clone(),
         size: a.size,
     };
@@ -306,9 +363,20 @@ pub fn plan(req: &Request, host: &Host) -> Result<Vec<Plan>, String> {
             let build = here.iter().find(|a| !a.cudart && a.backend == backend)?;
             let mut assets = vec![asset(build)];
             let mut why = why;
+            let of = build.version.clone();
+            if of != version {
+                let fam = family(&backend);
+                why.push_str(&match mine.iter().any(|a| !a.cudart && family(&a.backend) == fam) {
+                    true => format!(
+                        "; {version}'s {fam} build for {platform} comes without the CUDA runtime it needs here, so {of}'s, \
+                         the newest tested that has both"
+                    ),
+                    false => format!("; {version} has no {fam} build for {platform}, so {of}'s, the newest tested that has one"),
+                });
+            }
             if let Some((major, _)) = cuda_version(&backend) {
                 if host.cuda_runtime != Some(major) {
-                    if let Some(rt) = here.iter().find(|a| a.cudart && a.backend == backend) {
+                    if let Some(rt) = here.iter().find(|a| a.cudart && a.backend == backend && a.version == of) {
                         assets.push(asset(rt));
                         why.push_str(&format!("; no CUDA {major} runtime on the system, so its archive too"));
                     }
@@ -316,11 +384,11 @@ pub fn plan(req: &Request, host: &Host) -> Result<Vec<Plan>, String> {
             }
             Some(Plan {
                 id: "llamacpp".into(),
-                version: version.clone(),
-                install: format!("{version}-{backend}"),
+                install: format!("{of}-{backend}"),
+                tested: tested_versions.contains(&of.as_str()),
+                version: of,
                 backend,
                 assets,
-                tested: tested_versions.contains(&version.as_str()),
                 why,
                 offline: None,
                 extra: json!({}),
@@ -341,18 +409,131 @@ mod tests {
         plans.iter().map(|p| p.backend.as_str()).collect()
     }
 
-    /// The newest tested build's linux-x64 backend that starts with `prefix`,
-    /// as cuda-13.5 for "cuda-13.": llama.cpp moves the minor versions in its
-    /// archive names between builds (cuda-13.4 became cuda-13.5 at b12184), and
-    /// the recipe follows them. The recipe must keep a build of each.
+    /// The linux-x64 backend that starts with `prefix` in the newest tested build that has one, as cuda-13.5 for
+    /// "cuda-13.": llama.cpp moves the minor versions in its archive names between builds (cuda-13.4 became cuda-13.5
+    /// at b12184), and the recipe follows them; and it stops publishing a backend at times (Ubuntu's ROCm from b13489),
+    /// which then installs from the newest build that has it. A CUDA build counts only with its runtime in the same
+    /// release, as the hosts these tests make have none. The recipe must keep a build of each.
     fn linux_x64(prefix: &str) -> String {
-        let (version, archives) = &tested()[0];
-        archives
+        tested()
             .iter()
-            .filter(|a| a.platform == "linux-x64" && !a.cudart && a.backend.starts_with(prefix))
-            .map(|a| a.backend.clone())
-            .max_by_key(|b| cuda_version(b))
-            .unwrap_or_else(|| panic!("the recipe's newest build, {version}, has no {prefix}* build for linux-x64"))
+            .find_map(|(_, archives)| {
+                let runtime = |b: &str| archives.iter().any(|r| r.platform == "linux-x64" && r.cudart && r.backend == b);
+                archives
+                    .iter()
+                    .filter(|a| a.platform == "linux-x64" && !a.cudart && a.backend.starts_with(prefix))
+                    .filter(|a| cuda_version(&a.backend).is_none() || runtime(&a.backend))
+                    .map(|a| a.backend.clone())
+                    .max_by_key(|b| cuda_version(b))
+            })
+            .unwrap_or_else(|| panic!("no build the recipe lists has a {prefix}* build for linux-x64"))
+    }
+
+    /// A tested build made up for a test, so that what it checks holds whatever llama.cpp publishes next: its linux-x64
+    /// archives of `builds` (`cpu`, `rocm-10.0`, `cuda-12.8`) and the CUDA runtimes of `runtimes`.
+    fn made_up(version: &str, builds: &[&str], runtimes: &[&str]) -> (String, Vec<Archive>) {
+        let names = builds
+            .iter()
+            .map(|b| match *b {
+                "cpu" => format!("llama-{version}-bin-ubuntu-x64.tar.gz"),
+                b => format!("llama-{version}-bin-ubuntu-{b}-x64.tar.gz"),
+            })
+            .chain(runtimes.iter().map(|b| format!("cudart-llama-{version}-bin-ubuntu-{b}-x64.tar.gz")));
+        let archives = names.map(|n| Archive { sha256: Some("00".into()), size: Some(1), ..parse_name(&n).unwrap() }).collect();
+        (version.to_string(), archives)
+    }
+
+    fn from_build(p: &Plan, version: &str, backend: &str, assets: usize) {
+        assert_eq!((p.backend.as_str(), p.version.as_str(), p.install.clone(), p.tested), (backend, version, format!("{version}-{backend}"), true), "{p:?}");
+        assert_eq!(p.assets.len(), assets, "{:?}", p.assets);
+        for a in &p.assets {
+            assert!(a.name.contains(&format!("-{version}-")) && a.url.contains(&format!("/download/{version}/")), "{:?}", p.assets);
+        }
+    }
+
+    #[test]
+    fn a_backend_the_newest_build_dropped_comes_from_the_newest_tested_build_that_has_it() {
+        // As llama.cpp did at b13489 for Ubuntu's ROCm build (ggml-org/llama.cpp#35140): b3, the newest, has no ROCm
+        // and no CUDA 12 build; b2 has both, as b1 does.
+        let all = ["cpu", "rocm-10.0", "cuda-12.8", "cuda-13.5"];
+        let builds = vec![
+            made_up("b3", &["cpu", "cuda-13.5"], &["cuda-13.5"]),
+            made_up("b2", &all, &["cuda-12.8", "cuda-13.5"]),
+            made_up("b1", &all, &["cuda-12.8", "cuda-13.5"]),
+        ];
+        let mut amd = host("linux", "x64");
+        amd.rocm = true;
+        let plans = plan_from(&Request::default(), &amd, builds.clone()).unwrap();
+        assert_eq!(backends(&plans), ["rocm-10.0", "cpu"]);
+        from_build(&plans[0], "b2", "rocm-10.0", 1);
+        assert!(plans[0].why.ends_with("; b3 has no rocm build for linux-x64, so b2's, the newest tested that has one"), "{}", plans[0].why);
+        from_build(&plans[1], "b3", "cpu", 1);
+        assert!(!plans[1].why.contains("has no"), "{}", plans[1].why);
+
+        // A 12.x driver: the CUDA 12 build and the runtime beside it come from one build.
+        let mut nvidia = host("linux", "x64");
+        nvidia.nvidia_driver = Some("535.10".into());
+        from_build(&plan_from(&Request::default(), &nvidia, builds.clone()).unwrap()[0], "b2", "cuda-12.8", 2);
+
+        // A backend named with no version is the newest build's that has it; with the version named, that build's alone.
+        let rocm = Request { backend: Some("rocm".into()), ..Request::default() };
+        from_build(&plan_from(&rocm, &amd, builds.clone()).unwrap()[0], "b2", "rocm-10.0", 1);
+        let pinned = Request { version: Some("b3".into()), ..Request::default() };
+        assert_eq!(backends(&plan_from(&pinned, &amd, builds.clone()).unwrap()), ["cpu"]);
+        let e = plan_from(&Request { backend: Some("rocm".into()), ..pinned }, &amd, builds.clone()).unwrap_err();
+        assert!(e.contains("llama.cpp b3 has no rocm build for linux-x64"), "{e}");
+        // A backend no build has: what the newest has, not what the fallback would have taken from older ones.
+        let e = plan_from(&Request { backend: Some("metal".into()), ..Request::default() }, &amd, builds).unwrap_err();
+        assert_eq!(e, "llama.cpp b3 has no metal build for linux-x64 (it has: cpu, cuda-13.5)");
+    }
+
+    #[test]
+    fn a_cuda_build_and_its_runtime_come_from_one_build_that_has_both() {
+        // The recipe takes a release whose optional archive is missing: b2, the newest, may have a CUDA 12 build without
+        // its runtime, the runtime without the build, or neither. None stands in for the pair b1 has.
+        let with = |builds: &[&str], runtimes: &[&str]| vec![made_up("b2", builds, runtimes), made_up("b1", &["cpu", "cuda-12.8"], &["cuda-12.8"])];
+        let mut nvidia = host("linux", "x64");
+        nvidia.nvidia_driver = Some("535.10".into());
+        let auto = |builds: Vec<(String, Vec<Archive>)>, host: &Host| plan_from(&Request::default(), host, builds).unwrap();
+
+        // The runtime alone: the build it goes with is b1's, and so is a `--backend cuda` a 12.x driver runs.
+        let runtime_alone = with(&["cpu", "cuda-13.5"], &["cuda-12.8", "cuda-13.5"]);
+        let plans = auto(runtime_alone.clone(), &nvidia);
+        assert_eq!(backends(&plans), ["cuda-12.8", "cpu"]);
+        from_build(&plans[0], "b1", "cuda-12.8", 2);
+        assert!(plans[0].why.contains("b2 has no cuda-12 build for linux-x64"), "{}", plans[0].why);
+        from_build(&plans[1], "b2", "cpu", 1);
+        let cuda = Request { backend: Some("cuda".into()), ..Request::default() };
+        from_build(&plan_from(&cuda, &nvidia, runtime_alone).unwrap()[0], "b1", "cuda-12.8", 2);
+
+        // Neither: b1's pair.
+        from_build(&auto(with(&["cpu"], &[]), &nvidia)[0], "b1", "cuda-12.8", 2);
+
+        // The build alone, with no CUDA 12 runtime on the system: b1's pair, and the reason says what was missing.
+        let build_alone = with(&["cpu", "cuda-12.8"], &[]);
+        let p = &auto(build_alone.clone(), &nvidia)[0];
+        from_build(p, "b1", "cuda-12.8", 2);
+        assert!(p.why.contains("b2's cuda-12 build for linux-x64 comes without the CUDA runtime it needs here"), "{}", p.why);
+        // With the system's runtime b2's build serves on its own; with b2 named, it goes alone as ever.
+        let mut runtime_installed = nvidia.clone();
+        runtime_installed.cuda_runtime = Some(12);
+        from_build(&auto(build_alone.clone(), &runtime_installed)[0], "b2", "cuda-12.8", 1);
+        let pinned = Request { version: Some("b2".into()), ..Request::default() };
+        from_build(&plan_from(&pinned, &nvidia, build_alone).unwrap()[0], "b2", "cuda-12.8", 1);
+
+        // A newer minor in a whole pair is the newest build's, not a fall back to b1's older minor.
+        from_build(&auto(with(&["cpu", "cuda-12.9"], &["cuda-12.9"]), &nvidia)[0], "b2", "cuda-12.9", 2);
+
+        // A newer minor's build alone: b1's pair. Named in full, it is refused for the runtime it lacks, not as missing;
+        // with b2 named too, it goes alone.
+        let newer_alone = with(&["cpu", "cuda-12.9"], &["cuda-12.8"]);
+        from_build(&auto(newer_alone.clone(), &nvidia)[0], "b1", "cuda-12.8", 2);
+        let exact = Request { backend: Some("cuda-12.9".into()), ..Request::default() };
+        let e = plan_from(&exact, &nvidia, newer_alone.clone()).unwrap_err();
+        assert!(e.starts_with("llama.cpp b2's cuda-12.9 build for linux-x64 needs a CUDA 12 runtime: its release carries none"), "{e}");
+        assert!(e.ends_with("pass --version b2 to take the build alone"), "{e}");
+        let exact_of_b2 = Request { version: Some("b2".into()), ..exact };
+        from_build(&plan_from(&exact_of_b2, &nvidia, newer_alone).unwrap()[0], "b2", "cuda-12.9", 1);
     }
 
     #[test]
