@@ -55,8 +55,8 @@ fn the_sequence_table_stops_at_llama_cpps_limit() {
     let rt = open(160, Some(false)).unwrap_or_else(|e| panic!("160 lanes fit a table of 256: {e}"));
     assert_eq!(rt.describe().max_seqs, 255, "the shared pool: every id but the scratch one");
     drop(rt);
-    let rt = open(160, None).unwrap_or_else(|e| panic!("160 lanes fit 162 buffers: {e}"));
-    assert_eq!(rt.describe().max_seqs, 161, "a buffer per lane and two more: every buffer but the one kept free for moves");
+    let rt = open(160, None).unwrap_or_else(|e| panic!("160 lanes fit 161 buffers: {e}"));
+    assert_eq!(rt.describe().max_seqs, 161, "a buffer per lane and one more, every one of them the executor's");
     drop(rt);
     let err = open(256, None).err().expect("256 lanes and the scratch id do not fit").to_string();
     assert!(err.contains("at most 255 lanes"), "{err}");
@@ -1017,7 +1017,7 @@ fn lanes_moved_into_adjacent_buffers_decode_as_they_were() {
     let texts = ["The quick brown fox", "Once upon a time there was", "In the beginning", "A list of prime numbers:", "The capital of France is"];
     let prompts: Vec<Vec<u32>> = texts.iter().map(|t| tok.encode(t)).collect();
     let open = || {
-        // Six lanes: eight buffers, room for the copies and imports below.
+        // Six lanes: seven buffers, room for the copies and imports below.
         LlamaRuntime::open(LlamaConfig { model_path: path.clone(), max_seq_len: 256, max_batch: 6, streams: Some(true), ..Default::default() })
             .expect("open gguf")
     };
@@ -1087,4 +1087,74 @@ fn lanes_moved_into_adjacent_buffers_decode_as_they_were() {
     let want = apart.step(&[Feed { seq: again, input: Input::Tokens(&[9]), wants_row: true }]).unwrap();
     let d = close(&rows[0], &want[0]);
     assert!(d < reshape, "an exported prefix, imported, and a cut copy differ by {d} (tolerance {reshape})");
+}
+
+/// With every buffer held, lanes trade places with an idle sequence, and a prefix is
+/// exported from where its sequence is, which keeps the rest.
+#[test]
+fn with_every_buffer_held_lanes_swap_and_a_prefix_exports_in_place() {
+    let Some(path) = gguf() else {
+        eprintln!("SKIP: no GGUF");
+        return;
+    };
+    let tok = LlamaTokenizer::load(&path).expect("tokenizer");
+    let prompts: Vec<Vec<u32>> =
+        ["The quick brown fox", "Once upon a time there was", "A list of prime numbers:"].iter().map(|t| tok.encode(t)).collect();
+    let open = || {
+        LlamaRuntime::open(LlamaConfig { model_path: path.clone(), max_seq_len: 256, max_batch: 2, streams: Some(true), ..Default::default() })
+            .expect("open gguf")
+    };
+    let close = |a: &[f32], b: &[f32]| a.iter().zip(b).map(|(x, y)| (x - y).abs()).fold(0.0f32, f32::max);
+    let fill = |rt: &mut LlamaRuntime, p: &[u32]| {
+        let s = rt.seq_create().unwrap();
+        rt.step(&[Feed { seq: s, input: Input::Tokens(p), wants_row: false }]).unwrap();
+        s
+    };
+    let round = |rt: &mut LlamaRuntime, seqs: &[u64]| -> Vec<Vec<f32>> {
+        let feeds: Vec<Feed<'_>> = seqs.iter().map(|s| Feed { seq: *s, input: Input::Tokens(&[42]), wants_row: true }).collect();
+        rt.step(&feeds).unwrap()
+    };
+
+    let mut alone = open();
+    let (a, c) = (fill(&mut alone, &prompts[0]), fill(&mut alone, &prompts[2]));
+    let want = round(&mut alone, &[a, c]);
+    let b = fill(&mut alone, &prompts[1]);
+    let want_b = round(&mut alone, &[b]);
+
+    let mut full = open();
+    let d = full.describe();
+    if d.copy_shares_cells {
+        eprintln!("SKIP: this model keeps one shared pool (a buffer per lane is for plain attention)");
+        return;
+    }
+    assert_eq!(d.max_seqs, 3, "two lanes and one more buffer, every one the executor's");
+    let seqs: Vec<u64> = prompts.iter().map(|p| fill(&mut full, p)).collect();
+    assert_eq!(full.seq_create(), Err(PrimError::Capacity), "every buffer is held");
+    let (reshape, _) = tolerances(&full);
+    let got = round(&mut full, &[seqs[0], seqs[2]]);
+    for (i, (g, w)) in got.iter().zip(&want).enumerate() {
+        let d = close(g, w);
+        assert!(d < reshape, "lane {i} moved by {d} when it traded buffers (tolerance {reshape})");
+    }
+    let got_b = round(&mut full, &[seqs[1]]);
+    let d = close(&got_b[0], &want_b[0]);
+    assert!(d < reshape, "the idle sequence moved by {d} when it gave up its buffer (tolerance {reshape})");
+
+    let n = prompts[0].len() as u64;
+    let whole = full.seq_len(seqs[0]);
+    let prefix = full.seq_export(seqs[0], n, superfluid_abi::encoding::LOSSLESS).unwrap();
+    assert_eq!(full.seq_len(seqs[0]), whole, "the sequence keeps what follows the prefix");
+    let after = round(&mut full, &[seqs[0]]);
+    let mut again = open();
+    let s = fill(&mut again, &prompts[0]);
+    round(&mut again, &[s]);
+    let d = close(&after[0], &round(&mut again, &[s])[0]);
+    assert!(d < reshape, "the sequence a prefix was exported from moved by {d} (tolerance {reshape})");
+
+    full.seq_free(seqs[1]);
+    let back = full.seq_create().unwrap();
+    assert_eq!(full.seq_import(back, &prefix).unwrap(), n);
+    let fresh = fill(&mut again, &prompts[0]);
+    let d = close(&row(&mut full, back, &[9]), &row(&mut again, fresh, &[9]));
+    assert!(d < reshape, "the exported prefix and the same tokens prefilled differ by {d} (tolerance {reshape})");
 }

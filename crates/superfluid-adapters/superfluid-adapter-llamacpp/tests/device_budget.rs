@@ -189,7 +189,7 @@ fn with_a_buffer_per_lane_an_entry_that_gives_up_its_slot_is_kept_as_its_export(
         eprintln!("SKIP: this model keeps one shared pool (a buffer per lane is for plain attention)");
         return;
     }
-    assert_eq!((d.max_seqs, d.cache_resident_cells), (3, 0), "four buffers, one kept free for moves, and no bound on what rests in them");
+    assert_eq!((d.max_seqs, d.cache_resident_cells), (3, 0), "three buffers, all of them the executor's, and no bound on what rests in them");
     assert!(d.cache_exported_cells > 0);
     let mut h = Harness::with_engine(Executor::new(rt, ExecutorConfig::default())).with_max_decode_lanes(2);
     let (_, same_state) = tolerances(h.engine.primitives());
@@ -285,8 +285,8 @@ fn the_ledger_follows_copy_chains_and_the_limits_follow_the_config() {
     let d = open(None).describe();
     assert_eq!(
         (d.max_seq_len, d.max_seqs, d.cells_total),
-        (8192, 9, 10 * 8192),
-        "ten buffers: one per lane, one for a cached prefix, one kept free for moves"
+        (8192, 9, 9 * 8192),
+        "nine buffers: one per lane and one for a finished conversation"
     );
     assert!(!d.copy_shares_cells && d.takeover_preferred && d.seed_min_tokens == 16);
 

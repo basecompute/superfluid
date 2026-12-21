@@ -713,6 +713,10 @@ pub struct LlamaRuntime {
     /// between moves: a fresh buffer's pages fault in as llama.cpp writes them, which
     /// on a GB10 took 0.1 to 1.2 s a move where a kept one takes 5 ms for 700 tokens.
     moves: Vec<u8>,
+    /// The second sequence of a swap, kept between swaps as `moves` is.
+    aside: Vec<u8>,
+    /// A sequence's state could not be put back: every step after fails.
+    lost: bool,
 }
 
 impl LlamaRuntime {
@@ -797,13 +801,12 @@ impl LlamaRuntime {
         let n_streams = {
             let asked = cfg.streams.unwrap_or(cfg.n_seq_max == 0 && cfg.cells_total == 0);
             let lanes = cfg.max_batch as u64;
-            // A buffer per lane, one for a cached prefix the lanes copy from,
-            // one free for moves. Each buffer holds a full context, so every
-            // one more is a whole sequence's KV.
-            let most = (lanes + 2).clamp(4, MAX_SEQUENCES as u64);
+            // A buffer per lane, and one more where it fits for a finished conversation to
+            // rest in while every lane is busy. Each buffer is a whole sequence's KV.
+            let most = (lanes + 1).min(MAX_SEQUENCES as u64);
             let fit = superfluid_executor::sizing::budgeted_cells(most * per_seq, per_seq, kv_bytes_per_token, free) / per_seq;
             let count = most.min(fit);
-            if asked && !recurrent && !sliding_window && count > lanes {
+            if asked && !recurrent && !sliding_window && count >= lanes {
                 count as u32
             } else {
                 if cfg.streams == Some(true) {
@@ -980,6 +983,15 @@ impl LlamaRuntime {
             cfg.cells_total
         };
         let mut ctx = make_context(cells)?;
+        if streams {
+            eprintln!(
+                "superfluid-workerd: llamacpp KV: a buffer per lane, {n_streams} x {} tokens ({} for the lanes{}), {:.1} GB",
+                superfluid_executor::sizing::tokens(per_seq),
+                cfg.max_batch,
+                if n_streams > cfg.max_batch { ", one for a finished conversation" } else { "" },
+                (n_streams as u64 * per_seq * kv_bytes_per_token) as f64 / 1e9,
+            );
+        }
         // A buffer per sequence is sized per lane; only a shared pool shrinks.
         if !streams && cfg.cells_total == 0 {
             if let Some(d) = &device {
@@ -1049,7 +1061,7 @@ impl LlamaRuntime {
         };
         // SAFETY: vocab is live.
         let vocab_size = unsafe { sys::llama_vocab_n_tokens(vocab) } as u32;
-        let usable_ids = n_seq_max - 1;
+        let usable_ids = if streams { n_seq_max } else { n_seq_max - 1 };
         let max_seq_len = n_ctx_seq.min(cfg.max_seq_len) as u64;
         // In a shared pool the cache holds a lane's worth; with a buffer per lane, what the
         // buffers hold. Exports: as much as the pool, within the host memory bounds.
@@ -1100,7 +1112,7 @@ impl LlamaRuntime {
             sampling_defaults: gguf_sampling_defaults(|k| meta(model, k)),
         };
         let scratch = (!streams).then_some((n_seq_max - 1) as i32);
-        let free_ids: Vec<i32> = (0..if streams { n_seq_max } else { usable_ids } as i32).rev().collect();
+        let free_ids: Vec<i32> = (0..usable_ids as i32).rev().collect();
         let fills_batches = cfg.fill_batches && !streams && !recurrent && cfg.n_gpu_layers != 0 && desc.backend == "metal";
         Ok(LlamaRuntime {
             model,
@@ -1119,6 +1131,8 @@ impl LlamaRuntime {
             fills_batches,
             sync_steps: true,
             moves: Vec::new(),
+            aside: Vec::new(),
+            lost: false,
         })
     }
 
@@ -1212,20 +1226,70 @@ impl LlamaRuntime {
 
     fn transfer(&mut self, from: i32, to: i32) -> bool {
         self.clear(to);
-        // SAFETY: ctx is live; the buffer holds at least the size query, and
-        // the import reads the bytes the export wrote.
-        let ok = unsafe {
-            let size = sys::llama_state_seq_get_size(self.ctx, from);
-            if self.moves.len() < size {
-                self.moves.resize(size, 0);
+        let mut moves = std::mem::take(&mut self.moves);
+        let n = self.save_into(from, &mut moves);
+        let ok = n > 0 && self.load(to, &moves[..n]);
+        self.moves = moves;
+        ok
+    }
+
+    /// `id`'s state written into `buf`; the bytes written, 0 where llama.cpp wrote none.
+    fn save_into(&self, id: i32, buf: &mut Vec<u8>) -> usize {
+        // SAFETY: ctx is live; the buffer holds at least the size query.
+        unsafe {
+            let size = sys::llama_state_seq_get_size(self.ctx, id);
+            if buf.len() < size {
+                buf.resize(size, 0);
             }
-            let n = sys::llama_state_seq_get_data(self.ctx, self.moves.as_mut_ptr(), size, from);
-            n > 0 && sys::llama_state_seq_set_data(self.ctx, self.moves.as_ptr(), n, to) > 0
-        };
+            sys::llama_state_seq_get_data(self.ctx, buf.as_mut_ptr(), size, id)
+        }
+    }
+
+    /// `id` cleared and filled from `bytes`; left clear where the import fails.
+    fn load(&mut self, id: i32, bytes: &[u8]) -> bool {
+        self.clear(id);
+        // SAFETY: ctx is live; the import reads the slice alone.
+        let ok = unsafe { sys::llama_state_seq_set_data(self.ctx, bytes.as_ptr(), bytes.len(), id) } > 0;
         if !ok {
-            self.clear(to);
+            self.clear(id);
         }
         ok
+    }
+
+    /// The sequences in buffers `a` and `b` exchanged through host memory, their
+    /// handles with them; either buffer may be free. `Err`: one could not be put back.
+    fn swap(&mut self, a: i32, b: i32) -> Result<bool, PrimError> {
+        let held = |id: i32| self.seqs.values().any(|st| st.id == id && st.len > 0);
+        let (from_a, from_b) = (held(a), held(b));
+        let (mut moves, mut aside) = (std::mem::take(&mut self.moves), std::mem::take(&mut self.aside));
+        let na = if from_a { self.save_into(a, &mut moves) } else { 0 };
+        let nb = if from_b { self.save_into(b, &mut aside) } else { 0 };
+        let saved = (!from_a || na > 0) && (!from_b || nb > 0);
+        let fill = |rt: &mut Self, id: i32, bytes: &[u8], from: bool| {
+            if from {
+                rt.load(id, bytes)
+            } else {
+                rt.clear(id);
+                true
+            }
+        };
+        let swapped = saved && fill(self, b, &moves[..na], from_a) && fill(self, a, &aside[..nb], from_b);
+        let kept = swapped || !saved || (fill(self, a, &moves[..na], from_a) && fill(self, b, &aside[..nb], from_b));
+        (self.moves, self.aside) = (moves, aside);
+        if !kept {
+            self.lost = true;
+            return Err(PrimError::Fatal);
+        }
+        if swapped {
+            let other = |id: i32| if id == a { b } else if id == b { a } else { id };
+            for st in self.seqs.values_mut() {
+                st.id = other(st.id);
+            }
+            for f in &mut self.free_ids {
+                *f = other(*f);
+            }
+        }
+        Ok(swapped)
     }
 
     fn relocate(&mut self, from: i32, to: i32) {
@@ -1239,12 +1303,12 @@ impl LlamaRuntime {
         self.free_ids.push(from);
     }
 
-    fn make_adjacent(&mut self, ids: &mut [i32]) {
+    fn make_adjacent(&mut self, ids: &mut [i32]) -> Result<(), PrimError> {
         let n = ids.len() as i32;
         let mut active = ids.to_vec();
         active.sort_unstable();
         if n < 2 || active.windows(2).all(|w| w[1] == w[0] + 1) {
-            return;
+            return Ok(());
         }
         let is_active = |id: i32| active.binary_search(&id).is_ok();
         let held: std::collections::HashSet<i32> = self.seqs.values().map(|st| st.id).collect();
@@ -1253,7 +1317,7 @@ impl LlamaRuntime {
             let inside = |id: i32| id >= w && id < w + n;
             active.iter().filter(|id| !inside(**id)).count() + (w..w + n).filter(|id| !is_active(*id) && held.contains(id)).count()
         };
-        let Some(w) = (0..=(total - n).max(0)).min_by_key(|w| moves_for(*w)) else { return };
+        let Some(w) = (0..=(total - n).max(0)).min_by_key(|w| moves_for(*w)) else { return Ok(()) };
         let moved_cells: u64 = self
             .seqs
             .values()
@@ -1264,27 +1328,22 @@ impl LlamaRuntime {
             .map(|st| st.len.max(0) as u64)
             .sum();
         if moved_cells * self.desc.kv_bytes_per_token > MOVE_BYTES_MAX {
-            return;
+            return Ok(());
         }
         let inside = |id: i32| id >= w && id < w + n;
-        let mut placed: Vec<i32> = Vec::new();
-        for id in ids.iter_mut().filter(|id| !inside(**id)) {
-            let free_place = self.free_ids.iter().copied().filter(|f| inside(*f)).min();
-            let to = match free_place {
-                Some(to) => to,
-                None => {
-                    let idle = (w..w + n)
-                        .find(|b| !is_active(*b) && !placed.contains(b) && self.seqs.values().any(|st| st.id == *b));
-                    let Some(idle) = idle else { return };
-                    let Some(out) = self.free_ids.iter().copied().filter(|f| !inside(*f)).min() else { return };
-                    self.relocate(idle, out);
-                    idle
-                }
-            };
-            self.relocate(*id, to);
-            placed.push(to);
-            *id = to;
+        for k in 0..ids.len() {
+            if inside(ids[k]) {
+                continue;
+            }
+            // A free buffer in the window, else one an idle sequence holds: it trades places.
+            let free = self.free_ids.iter().copied().filter(|f| inside(*f)).min();
+            let Some(to) = free.or_else(|| (w..w + n).find(|b| !ids.contains(b))) else { return Ok(()) };
+            if !self.swap(ids[k], to)? {
+                return Ok(());
+            }
+            ids[k] = to;
         }
+        Ok(())
     }
 
     fn clear(&mut self, id: i32) {
@@ -1654,38 +1713,42 @@ impl RuntimePrimitives for LlamaRuntime {
         if len > cur || (!self.desc.truncate_partial && len != cur) {
             return Err(PrimError::OutOfBoundary);
         }
-        let source = if len == cur {
-            id
+        let mut buf = Vec::new();
+        let n = if len == cur {
+            self.save_into(id, &mut buf)
         } else if let Some(scratch) = self.scratch {
             self.clear(scratch);
             // SAFETY: mem is live; [0, len) is within the source.
             unsafe { sys::llama_memory_seq_cp(self.mem, id, scratch, 0, len as sys::llama_pos) };
-            scratch
-        } else {
-            let Some(spare) = self.free_ids.last().copied() else { return Err(PrimError::Capacity) };
+            let n = self.save_into(scratch, &mut buf);
+            self.clear(scratch);
+            n
+        } else if let Some(spare) = self.free_ids.last().copied() {
             // SAFETY: mem is live; `spare` is this context's.
             let cut = self.transfer(id, spare) && unsafe { sys::llama_memory_seq_rm(self.mem, spare, len as sys::llama_pos, -1) };
-            if !cut {
-                self.clear(spare);
+            let n = if cut { self.save_into(spare, &mut buf) } else { 0 };
+            self.clear(spare);
+            n
+        } else {
+            // Every buffer is held: the sequence is cut where it is and put back whole.
+            let mut whole = std::mem::take(&mut self.aside);
+            let kept = self.save_into(id, &mut whole);
+            // SAFETY: mem is live; the cut is within the sequence.
+            let cut = kept > 0 && unsafe { sys::llama_memory_seq_rm(self.mem, id, len as sys::llama_pos, -1) };
+            let n = if cut { self.save_into(id, &mut buf) } else { 0 };
+            let back = !cut || self.load(id, &whole[..kept]);
+            self.aside = whole;
+            if !back {
+                self.lost = true;
                 return Err(PrimError::Fatal);
             }
-            spare
+            n
         };
-        // SAFETY: ctx is live; the buffer is sized by the size query.
-        let bytes = unsafe {
-            let size = sys::llama_state_seq_get_size(self.ctx, source);
-            let mut buf = vec![0u8; size];
-            let n = sys::llama_state_seq_get_data(self.ctx, buf.as_mut_ptr(), size, source);
-            buf.truncate(n);
-            buf
-        };
-        if source != id {
-            self.clear(source);
-        }
-        if bytes.is_empty() {
+        if n == 0 {
             return Err(PrimError::Fatal);
         }
-        Ok(bytes)
+        buf.truncate(n);
+        Ok(buf)
     }
 
     fn seq_import(&mut self, seq: Seq, payload: &[u8]) -> Result<u64, PrimError> {
@@ -1735,6 +1798,9 @@ impl LlamaRuntime {
     /// One packed pass with a row after every token of each feed that wants
     /// rows, grouped per feed in feed order.
     fn run_rows(&mut self, feeds: &[Feed<'_>]) -> Result<Vec<Vec<Vec<f32>>>, PrimError> {
+        if self.lost {
+            return Err(PrimError::Fatal);
+        }
         let mut ids: Vec<i32> = Vec::with_capacity(feeds.len());
         for f in feeds {
             ids.push(self.id(f.seq)?);
@@ -1777,6 +1843,9 @@ impl LlamaRuntime {
     }
 
     fn run(&mut self, feeds: &[Feed<'_>], argmax: bool) -> Result<(Vec<Vec<f32>>, Vec<u32>), PrimError> {
+        if self.lost {
+            return Err(PrimError::Fatal);
+        }
         let mut order: Vec<usize> = (0..feeds.len()).collect();
         let mut ids: Vec<i32> = Vec::with_capacity(feeds.len());
         for f in feeds {
@@ -1785,7 +1854,7 @@ impl LlamaRuntime {
         let decode_round = feeds.iter().all(|f| f.wants_row && matches!(f.input, Input::Tokens(t) if t.len() == 1));
         if self.streams {
             if decode_round {
-                self.make_adjacent(&mut ids);
+                self.make_adjacent(&mut ids)?;
             }
             order.sort_by_key(|&i| ids[i]);
         }
