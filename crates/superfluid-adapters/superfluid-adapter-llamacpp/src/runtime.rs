@@ -157,6 +157,15 @@ fn export_budget(n_ctx: u64, kv_bytes_per_token: u64, device: Option<(u64, u64)>
     (granted, within)
 }
 
+/// The buffers of a buffer per lane that fit in `free` bytes (0: unknown, all fit): one a
+/// lane, and one more for a finished conversation to rest in while every lane is busy. Each
+/// is a whole sequence's KV. Fewer than `lanes`, none included, and the layout does not fit.
+fn lane_buffers(lanes: u64, per_seq: u64, kv_bytes_per_token: u64, free: u64) -> u64 {
+    let most = (lanes + 1).min(MAX_SEQUENCES as u64);
+    // No sequence is granted past the budget: one that does not fit is the shared pool's to size.
+    superfluid_executor::sizing::budgeted_cells(most * per_seq, 0, kv_bytes_per_token, free) / per_seq
+}
+
 struct OffloadMemory {
     backend: String,
     integrated: bool,
@@ -715,8 +724,12 @@ pub struct LlamaRuntime {
     moves: Vec<u8>,
     /// The second sequence of a swap, kept between swaps as `moves` is.
     aside: Vec<u8>,
-    /// A sequence's state could not be put back: every step after fails.
+    /// A sequence's state could not be put back, though its length is still told: every
+    /// step and export after fails.
     lost: bool,
+    /// The next `load` fails, as where llama.cpp refuses the state.
+    #[cfg(test)]
+    fail_next_load: bool,
 }
 
 impl LlamaRuntime {
@@ -801,11 +814,7 @@ impl LlamaRuntime {
         let n_streams = {
             let asked = cfg.streams.unwrap_or(cfg.n_seq_max == 0 && cfg.cells_total == 0);
             let lanes = cfg.max_batch as u64;
-            // A buffer per lane, and one more where it fits for a finished conversation to
-            // rest in while every lane is busy. Each buffer is a whole sequence's KV.
-            let most = (lanes + 1).min(MAX_SEQUENCES as u64);
-            let fit = superfluid_executor::sizing::budgeted_cells(most * per_seq, per_seq, kv_bytes_per_token, free) / per_seq;
-            let count = most.min(fit);
+            let count = lane_buffers(lanes, per_seq, kv_bytes_per_token, free);
             if asked && !recurrent && !sliding_window && count >= lanes {
                 count as u32
             } else {
@@ -1133,6 +1142,8 @@ impl LlamaRuntime {
             moves: Vec::new(),
             aside: Vec::new(),
             lost: false,
+            #[cfg(test)]
+            fail_next_load: false,
         })
     }
 
@@ -1248,6 +1259,10 @@ impl LlamaRuntime {
     /// `id` cleared and filled from `bytes`; left clear where the import fails.
     fn load(&mut self, id: i32, bytes: &[u8]) -> bool {
         self.clear(id);
+        #[cfg(test)]
+        if std::mem::take(&mut self.fail_next_load) {
+            return false;
+        }
         // SAFETY: ctx is live; the import reads the slice alone.
         let ok = unsafe { sys::llama_state_seq_set_data(self.ctx, bytes.as_ptr(), bytes.len(), id) } > 0;
         if !ok {
@@ -1705,6 +1720,9 @@ impl RuntimePrimitives for LlamaRuntime {
     }
 
     fn seq_export(&mut self, seq: Seq, len: u64, enc: u8) -> Result<Vec<u8>, PrimError> {
+        if self.lost {
+            return Err(PrimError::Fatal);
+        }
         if enc != encoding::LOSSLESS {
             return Err(PrimError::Unsupported);
         }
@@ -1912,6 +1930,67 @@ impl LlamaRuntime {
             slots.into_iter().flatten().collect()
         };
         Ok((back(rows), back_ids(picks)))
+    }
+}
+
+#[cfg(test)]
+mod lane_buffer_tests {
+    use super::{lane_buffers, LlamaConfig, LlamaRuntime, MAX_SEQUENCES};
+    use superfluid_abi::encoding::LOSSLESS;
+    use superfluid_executor::{sizing::POOL_SHARE_OF_FREE, Feed, Input, PrimError, RuntimePrimitives};
+
+    #[test]
+    fn a_buffer_per_lane_is_kept_only_where_every_lane_fits() {
+        // Qwen3-0.6B at 16,384 tokens: 1.9 GB of KV a buffer.
+        let (kv, per_seq) = (114_688u64, 16_384u64);
+        let free_for = |cells: u64| ((cells * kv) as f64 / POOL_SHARE_OF_FREE).ceil() as u64;
+        let buffers = |lanes, free| lane_buffers(lanes, per_seq, kv, free);
+        assert_eq!(buffers(1, 1536 << 20), 0, "one lane past the budget is no buffer, not one");
+        assert_eq!(buffers(1, free_for(per_seq) - 1024 * kv), 0);
+        assert_eq!(buffers(2, free_for(2 * per_seq) - 1024 * kv), 1, "one lane of two");
+        assert_eq!(buffers(1, free_for(per_seq) + kv), 1, "the lane alone");
+        assert_eq!(buffers(2, free_for(2 * per_seq) + kv), 2, "the lanes alone");
+        assert_eq!(buffers(1, free_for(2 * per_seq) + kv), 2, "the lane, and one for a finished conversation");
+        assert_eq!(buffers(1, u64::MAX / 2), 2, "and never more");
+        assert_eq!(buffers(8, 0), 9, "no free figure: all of them");
+        assert_eq!(buffers(MAX_SEQUENCES as u64 - 1, 0), MAX_SEQUENCES as u64);
+    }
+
+    /// The state is gone and the length is not, so an export asked for again would seal no
+    /// tokens under the length of some.
+    #[test]
+    fn a_sequence_not_put_back_after_its_export_is_never_exported_again() {
+        let Some(path) = std::env::var_os("SUPERFLUID_TEST_GGUF").map(std::path::PathBuf::from).filter(|p| p.is_file()) else {
+            eprintln!("SKIP: set SUPERFLUID_TEST_GGUF (and SUPERFLUID_LLAMA_LIB) to a GGUF");
+            return;
+        };
+        if let Err(why) = super::sys::load() {
+            eprintln!("SKIP: {why}");
+            return;
+        }
+        let cfg = LlamaConfig { model_path: path, max_seq_len: 256, max_batch: 1, streams: Some(true), ..Default::default() };
+        let mut rt = LlamaRuntime::open(cfg).expect("open gguf");
+        if !rt.streams {
+            eprintln!("SKIP: this model keeps one shared pool (a buffer per lane is for plain attention)");
+            return;
+        }
+        let tokens = [1u32, 2, 3, 4, 5, 6, 7, 8];
+        let seqs: Vec<_> = std::iter::from_fn(|| rt.seq_create().ok()).collect();
+        assert_eq!(seqs.len(), 2, "every buffer is held");
+        for &seq in &seqs {
+            rt.step(&[Feed { seq, input: Input::Tokens(&tokens), wants_row: false }]).unwrap();
+        }
+        rt.seq_export(seqs[0], 4, LOSSLESS).expect("a prefix, and the sequence put back");
+
+        rt.fail_next_load = true;
+        assert_eq!(rt.seq_export(seqs[0], 4, LOSSLESS), Err(PrimError::Fatal), "the sequence is not put back");
+        assert!(!rt.fail_next_load, "it was cut where it is");
+        assert_eq!(rt.seq_len(seqs[0]), 8, "the length outlives the state");
+        for len in [8, 4] {
+            assert_eq!(rt.seq_export(seqs[0], len, LOSSLESS), Err(PrimError::Fatal), "{len} tokens asked for again");
+        }
+        let step = rt.step(&[Feed { seq: seqs[1], input: Input::Tokens(&[9]), wants_row: true }]);
+        assert_eq!(step, Err(PrimError::Fatal));
     }
 }
 
