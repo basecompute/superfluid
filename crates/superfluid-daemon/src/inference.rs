@@ -1981,7 +1981,7 @@ fn append_chat_messages(
             .iter()
             .map(|m| Ok(split_content(&m.content)?.text))
             .collect::<Result<Vec<_>, DaemonError>>()?;
-        daemon.append_tool_history(session, texts)?;
+        daemon.append_tool_history_run(session, texts)?;
         i += results;
     }
     Ok(())

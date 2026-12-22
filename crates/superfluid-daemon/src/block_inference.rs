@@ -298,7 +298,7 @@ pub(crate) fn build_session(
                     continue;
                 }
                 if !run.is_empty() {
-                    let ends = daemon.append_tool_history(session, std::mem::take(&mut run))?;
+                    let ends = daemon.append_tool_history_run(session, std::mem::take(&mut run))?;
                     message_ends.extend(run_by.drain(..).map(|n| ends[n - 1]));
                 }
                 if !images.is_empty() {

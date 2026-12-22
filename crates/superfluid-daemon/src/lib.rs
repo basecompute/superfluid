@@ -3102,10 +3102,33 @@ impl Daemon {
             .collect())
     }
 
+    /// One tool result the client replays. For several in a row, `append_tool_history_run`.
+    pub fn append_tool_history(
+        &self,
+        session: u64,
+        content: String,
+    ) -> Result<CommittedEvent, DaemonError> {
+        if self.active.lock().expect("active set").contains(&session) {
+            return Err(DaemonError::SessionBusy(session));
+        }
+        let mut span = self.separator_for(session);
+        span.extend(
+            self.codec()
+                .render_tool_result("", &content)
+                .ok_or(DaemonError::Protocol("codec has no tool dialect"))?,
+        );
+        self.store.lock().expect("store").append_message(
+            session,
+            wal::role::TOOL,
+            content,
+            span,
+        )
+    }
+
     /// Tool results the client replays one after another. Where the model's template gives them one
     /// turn they are one event, so that no fork, trim or rebase can end inside the turn. Returns
     /// where in the session's stream each result ends.
-    pub fn append_tool_history(&self, session: u64, results: Vec<String>) -> Result<Vec<usize>, DaemonError> {
+    pub fn append_tool_history_run(&self, session: u64, results: Vec<String>) -> Result<Vec<usize>, DaemonError> {
         if self.active.lock().expect("active set").contains(&session) {
             return Err(DaemonError::SessionBusy(session));
         }

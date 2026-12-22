@@ -8,7 +8,7 @@ use superfluid_daemon::codec::{
 };
 use superfluid_daemon::template_codec::TemplateCodec;
 use superfluid_daemon::wal::role;
-use superfluid_daemon::{Daemon, EngineHost, GenParams, SessionStore};
+use superfluid_daemon::{CommittedEvent, Daemon, EngineHost, GenParams, SessionStore};
 use superfluid_engine::{EngineConfig, MockEngine};
 use superfluid_engine::Tokenizer;
 
@@ -724,7 +724,7 @@ fn no_fork_or_trim_ends_inside_a_turn_of_joined_results() {
         let calls = vec![("f".to_string(), "{}".to_string()); 2];
         d.append_assistant_with_tool_calls(parent, String::new(), calls, true).unwrap();
         let before = d.store().lock().unwrap().session(parent).unwrap().tokens.len();
-        let ends = d.append_tool_history(parent, vec!["one\n".into(), "two".into()]).unwrap();
+        let ends = d.append_tool_history_run(parent, vec!["one\n".into(), "two".into()]).unwrap();
         let tokens = d.store().lock().unwrap().session(parent).unwrap().tokens.clone();
         assert_eq!(ends.len(), 2, "{name}");
         assert!(before < ends[0] && ends[1] == tokens.len(), "{name}: {ends:?}");
@@ -743,4 +743,30 @@ fn no_fork_or_trim_ends_inside_a_turn_of_joined_results() {
         drop(d);
         let _ = std::fs::remove_dir_all(&dir);
     }
+}
+
+/// `append_tool_history` is public: one result, its event back, as in 0.2.10.
+#[test]
+fn one_replayed_result_is_the_same_event_through_either_method() {
+    let dir = std::env::temp_dir().join(format!("superfluid-tool-history-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let host = EngineHost::spawn(|| (MockEngine::new(EngineConfig::default()), None)).expect("spawn");
+    let codec = chatml_codec_from_tokenizer(over_template(CHATML_TEMPLATES[0].1)).expect("chatml");
+    let d = Daemon::new(SessionStore::open(&dir.join("wal.log")).unwrap(), host, Box::new(codec), 8);
+    let tokens = |append: &dyn Fn(u64)| {
+        let s = d.create(None, GenParams::default()).unwrap();
+        d.append_message(s, role::USER, "q".into()).unwrap();
+        append(s);
+        d.store().lock().unwrap().session(s).unwrap().tokens.clone()
+    };
+    let one = tokens(&|s| {
+        let event: CommittedEvent = d.append_tool_history(s, String::from("done")).unwrap();
+        assert_eq!(d.read(s, 0).unwrap().last().unwrap().event_id, event.event_id);
+    });
+    let run = tokens(&|s| {
+        d.append_tool_history_run(s, vec!["done".into()]).unwrap();
+    });
+    assert_eq!(one, run);
+    drop(d);
+    let _ = std::fs::remove_dir_all(&dir);
 }
