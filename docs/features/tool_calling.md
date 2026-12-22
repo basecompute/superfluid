@@ -59,7 +59,7 @@ The format is learned at load by rendering one synthetic call through the model'
 
 For wires that write values raw (XML, GLM, ATEM), each argument is typed from the tool's JSON Schema: a `string` property stays a string even when it reads `8080`.
 
-Muse Glimmer addresses a call to the tool by name, so a tool cannot be named `self`, `user` or `commentary`, which are whom its other messages are for: a request that declares one is a 400.
+Muse Glimmer addresses a call to the tool by name, so a tool cannot be named `self`, `user` or `commentary`, which are whom its other messages are for: a request that declares one is a 400. So is a chat request that declares a `namespace` tool: declare each function by its dotted name (`mail.send`), as the Responses API does for a namespace. An argument's value ends at its first `</atem:parameter>`, so a string cannot hold that tag.
 
 ## Streaming
 

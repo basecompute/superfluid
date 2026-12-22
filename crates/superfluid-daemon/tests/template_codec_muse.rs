@@ -654,23 +654,84 @@ fn raw_text_cut_at_the_token_limit_is_kept() {
     }
 }
 
+fn calls_message(to: &str, invocations: &str) -> String {
+    format!(" to={to}<|message|><atem:function_calls>\n{invocations}</atem:function_calls><|eot|>")
+}
+
 #[test]
-fn a_string_holding_the_close_tag_comes_back_whole() {
-    // What the forced call's grammar admits (tests/atem_grammar.rs): the value ends at the close
-    // tag that ends its line.
-    let content = "Use </atem:parameter> as a close tag";
-    let written = format!(
-        " to=write<|message|><atem:function_calls>\n<atem:invoke name=\"write\">\n\
-         <atem:parameter name=\"path\">a.md</atem:parameter>\n\
-         <atem:parameter name=\"content\">{content}</atem:parameter>\n</atem:invoke>\n</atem:function_calls><|eot|>"
+fn a_space_before_a_line_break_does_not_merge_what_follows() {
+    let params = "<atem:parameter name=\"days\">3</atem:parameter> \n<atem:parameter name=\"city\">Paris</atem:parameter>\n";
+    let one = calls_message("get_weather", &format!("<atem:invoke name=\"get_weather\">\n{params}</atem:invoke>\n"));
+    let two = calls_message(
+        "get_weather",
+        "<atem:invoke name=\"get_weather\">\n<atem:parameter name=\"city\">Paris</atem:parameter> \n</atem:invoke>\n\
+         <atem:invoke name=\"get_weather\">\n<atem:parameter name=\"city\">Rome</atem:parameter>\n</atem:invoke>\n",
     );
     for template in [V1_0, V1_5] {
         for stream in [false, true] {
-            let mut body = with_tools(stream, &[WRITE]);
-            body["tool_choice"] = "required".into();
-            let r = reply(&stack(template, &written), &body);
-            assert_eq!(r.calls, [("write".to_string(), serde_json::json!({"path": "a.md", "content": content}))], "{:?}", r.content);
-            assert_eq!(r.content, "");
+            let r = reply(&stack(template, &one), &chat_body(stream));
+            assert_eq!(r.calls, [("get_weather".to_string(), serde_json::json!({"days": 3, "city": "Paris"}))], "stream {stream}");
+            let r = reply(&stack(template, &two), &chat_body(stream));
+            assert_eq!(r.calls, [], "two invocations in a message are not one call: stream {stream}");
+            assert!(r.content.contains("Rome") && r.finish == "stop", "{:?}, {}", r.content, r.finish);
+        }
+    }
+}
+
+#[test]
+fn a_value_that_holds_the_close_tag_is_not_a_call_with_a_cut_value() {
+    // A value ends at its first close tag, as the checkpoint's own response template reads it and
+    // as the forced call's grammar holds it (tests/atem_grammar.rs). What goes on after it is no
+    // parameter, so the message is not a call.
+    let written = calls_message(
+        "write",
+        "<atem:invoke name=\"write\">\n<atem:parameter name=\"path\">a.md</atem:parameter>\n\
+         <atem:parameter name=\"content\">Use </atem:parameter> as a close tag</atem:parameter>\n</atem:invoke>\n",
+    );
+    for template in [V1_0, V1_5] {
+        for stream in [false, true] {
+            let r = reply(&stack(template, &written), &with_tools(stream, &[WRITE]));
+            assert_eq!(r.calls, [], "stream {stream}");
+            assert!(r.content.contains("as a close tag"), "what was written is not lost: {:?}", r.content);
+        }
+    }
+}
+
+#[test]
+fn a_namespace_is_refused_and_its_functions_are_called_by_their_dotted_names() {
+    type Codec = fn() -> Box<dyn TextCodec + Send + Sync>;
+    let codecs: [(&str, Codec); 3] = [
+        ("1.0", || auto(V1_0)),
+        ("1.5", || auto(V1_5)),
+        ("1.0 as --dialect atem", || superfluid_daemon::atem::atem_dialect(Arc::new(MuseTok(V1_0))).unwrap().0),
+    ];
+    let send = serde_json::json!({"type": "object", "properties": {"zip": {"type": "string"}}, "required": ["zip"]});
+    let namespace = serde_json::json!({"type": "namespace", "name": "mail", "description": "Mail.",
+        "tools": [{"type": "function", "name": "send", "description": "Send.", "parameters": send}]});
+    let function = serde_json::json!({"type": "function", "function": {"name": "mail.send", "description": "Send.", "parameters": send}});
+    let written = calls_message("mail.send", "<atem:invoke name=\"mail.send\">\n<atem:parameter name=\"zip\">90210</atem:parameter>\n</atem:invoke>\n");
+    for (which, codec) in codecs {
+        // The chat routes take function tools. As a function named `mail`, the namespace would be
+        // declared to the model as `mail.send` and held, typed and chosen as `mail`.
+        for choice in [serde_json::json!("auto"), serde_json::json!("required"), serde_json::json!({"type": "function", "function": {"name": "mail.send"}})] {
+            let s = stack_over(codec(), &written);
+            let mut body = chat_body(false);
+            body["tools"] = serde_json::json!([namespace]);
+            body["tool_choice"] = choice.clone();
+            let (status, payload) = post_any(s.addr, "/v1/chat/completions", &body);
+            assert_eq!(status, 400, "{which}, {choice}: {payload}");
+            if choice != serde_json::json!({"type": "function", "function": {"name": "mail.send"}}) {
+                assert!(payload.contains("namespace") && payload.contains("mail.send"), "{which}, {choice}: {payload}");
+            }
+        }
+        for choice in [serde_json::json!("auto"), serde_json::json!({"type": "function", "function": {"name": "mail.send"}})] {
+            for stream in [false, true] {
+                let mut body = chat_body(stream);
+                body["tools"] = serde_json::json!([function]);
+                body["tool_choice"] = choice.clone();
+                let r = reply(&stack_over(codec(), &written), &body);
+                assert_eq!(r.calls, [("mail.send".to_string(), serde_json::json!({"zip": "90210"}))], "{which}, {choice}, stream {stream}");
+            }
         }
     }
 }

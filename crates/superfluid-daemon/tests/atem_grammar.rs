@@ -112,17 +112,23 @@ fn a_forced_call_is_written_in_the_models_frame() {
 }
 
 #[test]
-fn a_string_the_grammar_admits_is_the_string_the_call_is_read_with() {
+fn a_string_ends_at_its_first_close_tag_in_the_grammar_as_in_the_parser() {
     let tools = [r#"{"type":"function","function":{"name":"write","parameters":{"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"}},"required":["path","content"]}}}"#.to_string()];
     let schemas = superfluid_daemon::codec::ToolSchemas::from_jsons(&tools);
-    for content in ["Use </atem:parameter> as a close tag", "</atem:parameter></atem:invoke>", "a</atem:parameter> <atem:parameter name=\"path\">b"] {
-        let written = call("write", "write", &format!("{}{}", param("path", "a.md"), param("content", content)));
-        check(|ids| forced_call_tag(ids, &tools), std::slice::from_ref(&written), &[]);
+    let write = |content: &str| call("write", "write", &format!("{}{}", param("path", "a.md"), param("content", content)));
+    // What the grammar admits, the parser reads back as written.
+    let held = ["", "a\n\n  b\n", "</atem:paramete", "a </atem:invoke> b", "<atem:parameter name=\"path\">x", "</atem:function_calls>\n"];
+    check(|ids| forced_call_tag(ids, &tools), &held.map(write), &[]);
+    for content in held {
+        let written = write(content);
         let body = written.split_once("<|message|>").unwrap().1;
         let (name, args) = superfluid_daemon::codec::ToolEnvelope::Atem.parse_call(body, Some(&schemas)).expect("the call parses");
         let args: serde_json::Value = serde_json::from_str(&args).unwrap();
         assert_eq!((name.as_str(), args), ("write", serde_json::json!({"path": "a.md", "content": content})));
     }
+    // A value cannot go on past a close tag: the parser would end it there.
+    let cut = ["Use </atem:parameter> as a close tag", "x</atem:parameter>\ny", "</atem:parameter></atem:invoke>"];
+    check(|ids| forced_call_tag(ids, &tools), &[], &cut.map(write));
 }
 
 #[test]

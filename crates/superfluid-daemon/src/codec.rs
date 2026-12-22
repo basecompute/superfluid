@@ -1636,7 +1636,8 @@ fn gemma_value_format(schema: &serde_json::Value, quote: Option<u32>) -> serde_j
 }
 
 /// An ATEM call between `<atem:function_calls>` and its close, as the model's template writes one.
-/// A value is written bare up to its close tag, so a string may hold any text.
+/// A value is written bare up to its close tag, so a string may hold any text but that tag:
+/// `parse_atem_call` ends the value there.
 pub(crate) fn atem_call_body_format(name: &str, params: &serde_json::Value) -> serde_json::Value {
     let args = resolve_local_ref(params, params);
     let props = args.get("properties").and_then(|p| p.as_object());
@@ -1647,10 +1648,16 @@ pub(crate) fn atem_call_body_format(name: &str, params: &serde_json::Value) -> s
         .unwrap_or_default();
     let param = |key: &str, schema: Option<&serde_json::Value>| {
         serde_json::json!({
-            "type": "tag",
-            "begin": format!("<atem:parameter name=\"{key}\">"),
-            "content": glm_value_format(schema, params),
-            "end": "</atem:parameter>\n",
+            "type": "sequence",
+            "elements": [
+                {
+                    "type": "tag",
+                    "begin": format!("<atem:parameter name=\"{key}\">"),
+                    "content": glm_value_format(schema, params),
+                    "end": "</atem:parameter>",
+                },
+                { "type": "const_string", "value": "\n" },
+            ]
         })
     };
     let mut elements = vec![serde_json::json!({
