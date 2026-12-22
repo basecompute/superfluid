@@ -4,6 +4,7 @@
 
 use std::cell::Cell;
 use std::ffi::{c_char, c_void, CStr, CString};
+use std::mem::MaybeUninit;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
@@ -321,7 +322,10 @@ pub struct llama_context_params_v3 {
     pub yarn_beta_fast: f32,
     pub yarn_beta_slow: f32,
     pub yarn_orig_ctx: u32,
-    pub defrag_thold: f32,
+    /// `defrag_thold`, a float, up to b12345; padding from b12346 on, which the
+    /// library may leave uninitialized. So the bytes are handed back to it as they
+    /// came and never read here as a float.
+    pub defrag_thold: MaybeUninit<f32>,
     pub cb_eval: ggml_backend_sched_eval_callback,
     pub cb_eval_user_data: *mut c_void,
     pub type_k: ggml_type,
@@ -370,7 +374,6 @@ pub struct llama_context_params_v4 {
     pub yarn_beta_fast: f32,
     pub yarn_beta_slow: f32,
     pub yarn_orig_ctx: u32,
-    pub defrag_thold: f32,
     pub cb_eval: ggml_backend_sched_eval_callback,
     pub cb_eval_user_data: *mut c_void,
     pub type_k: ggml_type,
@@ -1049,6 +1052,8 @@ mod tests {
         // b12191's layout, as offsetof on its include/llama.h gives: moe_cache_cpu_share, a
         // float, follows moe_cache_size, and the abort callback is aligned past it. The
         // defaults cannot tell the float from the padding (both zero), so it is pinned here.
+        assert_eq!(std::mem::offset_of!(llama_context_params_v3, defrag_thold), 84);
+        assert_eq!(std::mem::offset_of!(llama_context_params_v3, cb_eval), 88);
         assert_eq!(std::mem::offset_of!(llama_context_params_v3, moe_cache_size), 112);
         assert_eq!(std::mem::offset_of!(llama_context_params_v3, moe_cache_cpu_share), 120);
         assert_eq!(std::mem::offset_of!(llama_context_params_v3, abort_callback), 128);
@@ -1065,6 +1070,9 @@ mod tests {
         // b13576's layout, as offsetof on its include/llama.h gives: kv_offload_dir, a
         // pointer, sits between moe_cache_cpu_share and the abort callback. The defaults
         // cannot tell that order (all are zero), so it is pinned here.
+        // Four bytes of padding follow yarn_orig_ctx, where defrag_thold was.
+        assert_eq!(std::mem::offset_of!(llama_context_params_v4, yarn_orig_ctx), 80);
+        assert_eq!(std::mem::offset_of!(llama_context_params_v4, cb_eval), 88);
         assert_eq!(std::mem::offset_of!(llama_context_params_v4, moe_cache_size), 112);
         assert_eq!(std::mem::offset_of!(llama_context_params_v4, moe_cache_cpu_share), 120);
         assert_eq!(std::mem::offset_of!(llama_context_params_v4, kv_offload_dir), 128);
@@ -1242,7 +1250,6 @@ mod tests {
                     c.ctx_other = $v.ctx_other;
                     c.n_threads = $v.n_threads;
                     c.flash_attn_type = $v.flash_attn_type;
-                    c.defrag_thold = $v.defrag_thold;
                     c.offload_kqv = $v.offload_kqv;
                     c.no_perf = $v.no_perf;
                     c.op_offload = $v.op_offload;
@@ -1278,10 +1285,9 @@ mod tests {
         assert!(c.cb_eval.is_none() && c.abort_callback.is_none() && c.samplers.is_null() && c.ctx_other.is_null());
         assert!(m.devices.is_null() && m.kv_overrides.is_null() && !m.vocab_only);
         eprintln!(
-            "defaults: n_threads {} flash_attn {} defrag {} n_gpu_layers {} split {} bools {:?}",
+            "defaults: n_threads {} flash_attn {} n_gpu_layers {} split {} bools {:?}",
             c.n_threads,
             c.flash_attn_type,
-            c.defrag_thold,
             m.n_gpu_layers,
             m.split_mode,
             (c.embeddings, c.offload_kqv, c.no_perf, c.op_offload, c.swa_full, c.kv_unified)
