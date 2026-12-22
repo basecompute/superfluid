@@ -343,6 +343,58 @@ pub struct llama_context_params_v3 {
     pub ctx_other: *mut llama_context,
 }
 
+/// `llama_context_params` as llama.cpp lays it out from b13576 on: `kv_offload_dir`,
+/// a pointer, follows `moe_cache_cpu_share` and moves every field after it by another
+/// eight bytes. (b13574's struct, the build before it, is still b12191's.)
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct llama_context_params_v4 {
+    pub n_ctx: u32,
+    pub n_batch: u32,
+    pub n_ubatch: u32,
+    pub n_seq_max: u32,
+    pub n_rs_seq: u32,
+    pub n_outputs_max: u32,
+    pub n_outputs_max_per_seq: u32,
+    pub n_threads: i32,
+    pub n_threads_batch: i32,
+    pub ctx_type: llama_context_type,
+    pub rope_scaling_type: llama_rope_scaling_type,
+    pub pooling_type: llama_pooling_type,
+    pub attention_type: llama_attention_type,
+    pub flash_attn_type: llama_flash_attn_type,
+    pub rope_freq_base: f32,
+    pub rope_freq_scale: f32,
+    pub yarn_ext_factor: f32,
+    pub yarn_attn_factor: f32,
+    pub yarn_beta_fast: f32,
+    pub yarn_beta_slow: f32,
+    pub yarn_orig_ctx: u32,
+    pub defrag_thold: f32,
+    pub cb_eval: ggml_backend_sched_eval_callback,
+    pub cb_eval_user_data: *mut c_void,
+    pub type_k: ggml_type,
+    pub type_v: ggml_type,
+    /// b11480 and later: device cache for experts kept in host memory, 0 = off.
+    pub moe_cache_size: usize,
+    /// b12191 and later: the share of that cache's misses computed on the CPU, 0 = none.
+    pub moe_cache_cpu_share: f32,
+    /// b13576 and later: directory of a file the K/V of sparse attention layers is
+    /// mapped from, null = off.
+    pub kv_offload_dir: *const c_char,
+    pub abort_callback: ggml_abort_callback,
+    pub abort_callback_data: *mut c_void,
+    pub embeddings: bool,
+    pub offload_kqv: bool,
+    pub no_perf: bool,
+    pub op_offload: bool,
+    pub swa_full: bool,
+    pub kv_unified: bool,
+    pub samplers: *mut llama_sampler_seq_config,
+    pub n_samplers: usize,
+    pub ctx_other: *mut llama_context,
+}
+
 library_api! {
     fn llama_backend_init();
     fn llama_max_devices() -> usize;
@@ -352,12 +404,14 @@ library_api! {
     fn llama_model_load_from_file(path_model: *const c_char, params: llama_model_params) -> *mut llama_model;
     fn llama_model_free(model: *mut llama_model);
     fn llama_init_from_model(model: *mut llama_model, params: llama_context_params) -> *mut llama_context;
-    // The same two functions under the b11480 and b12191 layouts: which pair to
+    // The same two functions under the b11480, b12191 and b13576 layouts: which pair to
     // call is decided once, from the defaults the library returns (see `ContextLayout`).
     fn llama_context_default_params_v2() -> llama_context_params_v2 = "llama_context_default_params";
     fn llama_init_from_model_v2(model: *mut llama_model, params: llama_context_params_v2) -> *mut llama_context = "llama_init_from_model";
     fn llama_context_default_params_v3() -> llama_context_params_v3 = "llama_context_default_params";
     fn llama_init_from_model_v3(model: *mut llama_model, params: llama_context_params_v3) -> *mut llama_context = "llama_init_from_model";
+    fn llama_context_default_params_v4() -> llama_context_params_v4 = "llama_context_default_params";
+    fn llama_init_from_model_v4(model: *mut llama_model, params: llama_context_params_v4) -> *mut llama_context = "llama_init_from_model";
     fn llama_free(ctx: *mut llama_context);
     fn llama_model_get_vocab(model: *const llama_model) -> *const llama_vocab;
     fn llama_model_size(model: *const llama_model) -> u64;
@@ -742,14 +796,15 @@ unsafe fn returned(getter: *const ()) -> Returned {
 compile_error!("superfluid: the llama.cpp adapter reads llama.cpp's parameter defaults on AArch64 and x86-64 only");
 
 /// How the library lays out `llama_context_params`: as the builds up to b11479
-/// do, with the field b11480 inserted, or with the one b12191 added after it.
-/// Told from the defaults the library returns, read at the declared offsets of
-/// each layout.
+/// do, with the field b11480 inserted, with the one b12191 added after it, or with
+/// the one b13576 added after that. Told from the defaults the library returns,
+/// read at the declared offsets of each layout.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ContextLayout {
     V1,
     V2,
     V3,
+    V4,
 }
 
 macro_rules! field {
@@ -792,7 +847,7 @@ fn wrong_fields(fields: &[(&str, i64, i64)]) -> Vec<String> {
 }
 
 /// The layout the context defaults fit, else what is wrong with them read as
-/// the first layout, which is where a build older than both shows itself.
+/// the first layout, which is where a build older than all of them shows itself.
 fn context_layout_of(context: &[u8]) -> Result<ContextLayout, String> {
     let v1: [(&str, i64, i64); 16] = context_fields!(context, llama_context_params);
     let as_v1 = wrong_fields(&v1);
@@ -806,6 +861,10 @@ fn context_layout_of(context: &[u8]) -> Result<ContextLayout, String> {
     let v3: [(&str, i64, i64); 16] = context_fields!(context, llama_context_params_v3);
     if wrong_fields(&v3).is_empty() {
         return Ok(ContextLayout::V3);
+    }
+    let v4: [(&str, i64, i64); 16] = context_fields!(context, llama_context_params_v4);
+    if wrong_fields(&v4).is_empty() {
+        return Ok(ContextLayout::V4);
     }
     Err(as_v1.join("; "))
 }
@@ -825,7 +884,7 @@ fn model_layout_differs(model: &[u8]) -> Option<String> {
 }
 
 /// What is wrong with both parameter structs' defaults, when the context fits
-/// neither layout or the model params moved.
+/// no layout or the model params moved.
 #[cfg(test)]
 fn layout_differs(context: &[u8], model: &[u8]) -> Option<String> {
     let mut wrong: Vec<String> = context_layout_of(context).err().into_iter().collect();
@@ -840,6 +899,7 @@ fn longer_than_declared(context: &Returned, layout: ContextLayout, model: &Retur
         ContextLayout::V1 => std::mem::size_of::<llama_context_params>(),
         ContextLayout::V2 => std::mem::size_of::<llama_context_params_v2>(),
         ContextLayout::V3 => std::mem::size_of::<llama_context_params_v3>(),
+        ContextLayout::V4 => std::mem::size_of::<llama_context_params_v4>(),
     };
     let past = |r: &Returned, size: usize| r.0[size..].iter().any(|&b| b != FILL);
     if past(context, context_size) {
@@ -1002,6 +1062,23 @@ mod tests {
         assert_eq!(std::mem::offset_of!(llama_context_params_v3, samplers), 152);
         assert_eq!(std::mem::offset_of!(llama_context_params_v3, n_samplers), 160);
         assert_eq!(std::mem::offset_of!(llama_context_params_v3, ctx_other), 168);
+        // b13576's layout, as offsetof on its include/llama.h gives: kv_offload_dir, a
+        // pointer, sits between moe_cache_cpu_share and the abort callback. The defaults
+        // cannot tell that order (all are zero), so it is pinned here.
+        assert_eq!(std::mem::offset_of!(llama_context_params_v4, moe_cache_size), 112);
+        assert_eq!(std::mem::offset_of!(llama_context_params_v4, moe_cache_cpu_share), 120);
+        assert_eq!(std::mem::offset_of!(llama_context_params_v4, kv_offload_dir), 128);
+        assert_eq!(std::mem::offset_of!(llama_context_params_v4, abort_callback), 136);
+        assert_eq!(std::mem::offset_of!(llama_context_params_v4, abort_callback_data), 144);
+        assert_eq!(std::mem::offset_of!(llama_context_params_v4, embeddings), 152);
+        assert_eq!(std::mem::offset_of!(llama_context_params_v4, offload_kqv), 153);
+        assert_eq!(std::mem::offset_of!(llama_context_params_v4, no_perf), 154);
+        assert_eq!(std::mem::offset_of!(llama_context_params_v4, op_offload), 155);
+        assert_eq!(std::mem::offset_of!(llama_context_params_v4, swa_full), 156);
+        assert_eq!(std::mem::offset_of!(llama_context_params_v4, kv_unified), 157);
+        assert_eq!(std::mem::offset_of!(llama_context_params_v4, samplers), 160);
+        assert_eq!(std::mem::offset_of!(llama_context_params_v4, n_samplers), 168);
+        assert_eq!(std::mem::offset_of!(llama_context_params_v4, ctx_other), 176);
         assert_eq!(std::mem::offset_of!(llama_batch, n_tokens), 0);
         assert_eq!(std::mem::offset_of!(llama_batch, token), 8);
         assert_eq!(std::mem::offset_of!(llama_batch, embd), 16);
@@ -1067,11 +1144,18 @@ mod tests {
         b12191.truncate(RETURN_ROOM);
         assert_eq!(context_layout_of(&b12191), Ok(ContextLayout::V3));
         assert_eq!(std::mem::size_of::<llama_context_params_v3>(), std::mem::size_of::<llama_context_params_v2>() + 8);
+        // b13576 on: kv_offload_dir (null) after moe_cache_cpu_share.
+        let at = std::mem::offset_of!(llama_context_params_v4, kv_offload_dir);
+        let mut b13576 = b12191.clone();
+        b13576.splice(at..at, [0u8; 8]);
+        b13576.truncate(RETURN_ROOM);
+        assert_eq!(context_layout_of(&b13576), Ok(ContextLayout::V4));
+        assert_eq!(std::mem::size_of::<llama_context_params_v4>(), std::mem::size_of::<llama_context_params_v3>() + 8);
         // What b12202 showed read as v1: the bools land where v1 has n_samplers.
         let as_v1: [(&str, i64, i64); 16] = context_fields!(&b12191, llama_context_params);
         assert!(wrong_fields(&as_v1).iter().any(|w| w.starts_with("llama_context_params.offload_kqv defaults to 0")), "{as_v1:?}");
         assert!(wrong_fields(&as_v1).iter().any(|w| w.starts_with("llama_context_params.n_samplers defaults to 4311810304")), "{as_v1:?}");
-        // A build that fits neither is told by the first layout's reading, as before.
+        // A build that fits none is told by the first layout's reading, as before.
         let at = std::mem::offset_of!(llama_context_params, n_rs_seq);
         let mut older = context.clone();
         older.drain(at..at + 12);
@@ -1140,7 +1224,7 @@ mod tests {
         assert_eq!(longer_than_declared(&context, layout, &model), None, "the getter wrote past its struct, or the room was not the fill");
         eprintln!("{}: context params laid out as {layout:?}", lib.version);
         // SAFETY: the library is loaded; the getter of its own layout is the one called,
-        // and a v2 or v3 struct is read into the v1 names this test checks.
+        // and a later layout's struct is read into the v1 names this test checks.
         let (c, m) = unsafe {
             // The fields the layouts share, as v1 names them.
             macro_rules! as_v1 {
@@ -1179,6 +1263,13 @@ mod tests {
                     assert_eq!(v3.moe_cache_size, 0, "b11480's field, off by default");
                     assert_eq!(v3.moe_cache_cpu_share, 0.0, "b12191's field, none by default");
                     as_v1!(v3)
+                }
+                ContextLayout::V4 => {
+                    let v4 = llama_context_default_params_v4();
+                    assert_eq!(v4.moe_cache_size, 0, "b11480's field, off by default");
+                    assert_eq!(v4.moe_cache_cpu_share, 0.0, "b12191's field, none by default");
+                    assert!(v4.kv_offload_dir.is_null(), "b13576's field, off by default");
+                    as_v1!(v4)
                 }
             };
             (c, llama_model_default_params())
