@@ -37,6 +37,22 @@ pub(crate) enum Block {
         text: String,
     },
 }
+
+/// Whether `m` adds a tool result, which goes in before anything else it holds.
+fn opens_with_results(m: &BlockMessage) -> bool {
+    matches!(&m.content, Content::Blocks(b) if b.iter().any(|x| matches!(x, Block::ToolResult { .. })))
+}
+
+/// Whether `m` adds tool results and nothing after them.
+fn ends_with_results(m: &BlockMessage) -> bool {
+    opens_with_results(m)
+        && matches!(&m.content, Content::Blocks(b) if !b.iter().any(|x| match x {
+            Block::Text(t) => !t.is_empty(),
+            Block::Image(_) | Block::ToolCall { .. } => true,
+            Block::Reasoning(_) | Block::ToolResult { .. } => false,
+        }))
+}
+
 pub(crate) struct Outcome {
     pub generated: GenerateOutcome,
     pub usage: Usage,
@@ -236,6 +252,10 @@ pub(crate) fn build_session(
     }
     let first_turn_end = stream_len()?;
     let mut message_ends: Vec<usize> = Vec::with_capacity(req.messages.len());
+    // Results that go on into the next message, and for each message that gave some, how many
+    // there were by its end.
+    let mut run: Vec<String> = Vec::new();
+    let mut run_by: Vec<usize> = Vec::new();
     let mut any_image = false;
 
     // A turn after the last user query (a user message with text, not only
@@ -258,7 +278,6 @@ pub(crate) fn build_session(
             Content::Blocks(blocks) => {
                 let mut text = String::new();
                 let mut calls: Vec<(String, String)> = Vec::new();
-                let mut tool_results: Vec<String> = Vec::new();
                 let mut images: Vec<(String, String)> = Vec::new();
                 for b in blocks {
                     match b {
@@ -270,12 +289,17 @@ pub(crate) fn build_session(
                         Block::ToolCall {
                             name, arguments, ..
                         } => calls.push((name.clone(), arguments.clone())),
-                        Block::ToolResult { text, .. } => tool_results.push(text.clone()),
+                        Block::ToolResult { text, .. } => run.push(text.clone()),
                         _ => {}
                     }
                 }
-                for content in tool_results {
-                    daemon.append_tool_history(session, content)?;
+                if ends_with_results(m) && req.messages.get(i + 1).is_some_and(opens_with_results) {
+                    run_by.push(run.len());
+                    continue;
+                }
+                if !run.is_empty() {
+                    let ends = daemon.append_tool_history_run(session, std::mem::take(&mut run))?;
+                    message_ends.extend(run_by.drain(..).map(|n| ends[n - 1]));
                 }
                 if !images.is_empty() {
                     any_image = true;

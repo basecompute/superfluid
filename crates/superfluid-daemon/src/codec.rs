@@ -208,6 +208,12 @@ pub trait TextCodec: Send {
         None
     }
 
+    /// The one turn a template gives several tool results in a row, as the part of it each result
+    /// adds; `None` where each result is a turn of its own.
+    fn render_tool_run(&self, _results: &[String]) -> Option<Vec<Vec<u32>>> {
+        None
+    }
+
     fn render_assistant_with_tool_calls(
         &self,
         _content: &str,
@@ -2070,6 +2076,9 @@ impl TextCodec for WithToolEnvelope {
     fn render_tool_result(&self, name: &str, content: &str) -> Option<Vec<u32>> {
         self.inner.render_tool_result(name, content)
     }
+    fn render_tool_run(&self, results: &[String]) -> Option<Vec<Vec<u32>>> {
+        self.inner.render_tool_run(results)
+    }
     fn render_assistant_with_tool_calls(
         &self,
         content: &str,
@@ -3580,6 +3589,14 @@ pub struct ChatMlCodec {
     assistant_openers: std::sync::OnceLock<AssistantOpeners>,
     /// Whether the template trims a message's content before placing it.
     trims_content: std::sync::OnceLock<bool>,
+    tool_run: std::sync::OnceLock<Option<ToolRunForm>>,
+}
+
+/// How a template that gives consecutive tool results one turn places each: as it is or trimmed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ToolRunForm {
+    AsIs,
+    Trimmed,
 }
 
 /// See `ChatMlCodec::assistant_openers`. Qwen3.5 opens only a turn no
@@ -3637,6 +3654,7 @@ impl ChatMlCodec {
             thinking_switch: false,
             assistant_openers: std::sync::OnceLock::new(),
             trims_content: std::sync::OnceLock::new(),
+            tool_run: std::sync::OnceLock::new(),
         };
         codec.think = codec.derive_think_suffixes().unwrap_or_else(|| codec.assumed_think_suffixes());
         codec.thinking_switch = thinking_switch_changes(|msgs, tools, on| {
@@ -3791,6 +3809,54 @@ impl ChatMlCodec {
         })
     }
 
+    /// Tool results that share a user turn: the first opens it, the last closes it.
+    fn joined_tool_results(&self, results: &[String], form: ToolRunForm) -> Vec<Vec<u32>> {
+        let mut spans: Vec<Vec<u32>> = results
+            .iter()
+            .enumerate()
+            .map(|(i, content)| {
+                let (mut span, open) = match i {
+                    0 => (vec![self.im_start], "user\n<tool_response>\n"),
+                    _ => (Vec::new(), "\n<tool_response>\n"),
+                };
+                let content = match form {
+                    ToolRunForm::AsIs => content.as_str(),
+                    ToolRunForm::Trimmed => content.trim(),
+                };
+                span.extend(self.inner.encode_pieces(&[(open, false), (content, true), ("\n</tool_response>", false)]));
+                span
+            })
+            .collect();
+        if let Some(last) = spans.last_mut() {
+            last.extend([self.im_end, self.newline]);
+        }
+        spans
+    }
+
+    /// How the template joins consecutive tool results, where it does so in the very tokens
+    /// `joined_tool_results` makes. Without a template each keeps a turn of its own.
+    fn tool_run_form(&self) -> Option<ToolRunForm> {
+        *self.tool_run.get_or_init(|| {
+            let t = self.template.as_deref()?;
+            let results = ["\n one \n".to_string(), " two\n\n".to_string()];
+            let id = |i: usize| format!("call_{i}");
+            let mut calling = ChatMessage::new(crate::wal::role::ASSISTANT, "");
+            calling.tool_calls = (0..results.len())
+                .map(|i| ToolCallMsg { id: id(i), name: "probe".into(), arguments: "{}".into() })
+                .collect();
+            let mut msgs = vec![ChatMessage::new(crate::wal::role::USER, "x"), calling];
+            msgs.extend(results.iter().enumerate().map(|(i, r)| ChatMessage {
+                tool_call_id: Some(id(i)),
+                name: Some("probe".into()),
+                ..ChatMessage::new(crate::wal::role::TOOL, r.as_str())
+            }));
+            let turns = t.render_turns_structured(&msgs, &[])?;
+            [ToolRunForm::AsIs, ToolRunForm::Trimmed]
+                .into_iter()
+                .find(|form| turns.ends_with(&self.joined_tool_results(&results, *form).concat()))
+        })
+    }
+
     /// An assistant turn with `opener` after its role line; the turn as it is
     /// where the opener is empty or the turn does not begin as one.
     fn opened(&self, turn: Vec<u32>, opener: &str) -> Vec<u32> {
@@ -3826,11 +3892,10 @@ impl ChatMlCodec {
         tools: &[String],
         kwargs: &serde_json::Map<String, serde_json::Value>,
     ) -> Option<Vec<(String, bool)>> {
-        let body_for = |sys: &str| -> Option<String> {
-            let msgs = [
-                ChatMessage::new(crate::wal::role::SYSTEM, sys),
-                ChatMessage::new(crate::wal::role::USER, "x"),
-            ];
+        let body_for = |sys: Option<&str>| -> Option<String> {
+            let mut msgs: Vec<ChatMessage> =
+                sys.map(|sys| ChatMessage::new(crate::wal::role::SYSTEM, sys)).into_iter().collect();
+            msgs.push(ChatMessage::new(crate::wal::role::USER, "x"));
             let toks = t.render_turns_structured_with(&msgs, tools, kwargs)?;
             let open = toks.iter().position(|&x| x == self.im_start)?;
             let end = toks[open..].iter().position(|&x| x == self.im_end)? + open;
@@ -3846,10 +3911,15 @@ impl ChatMlCodec {
             (!joined.trim().is_empty()).then_some(pieces)
         };
         let Some(sys) = system.filter(|s| !s.is_empty()) else {
-            return non_empty(vec![(body_for("")?, false)]);
+            let empty = body_for(Some(""))?;
+            // A template may set its own text off from an empty system message (a blank line)
+            // that it leaves out where there is none. Only that spacing is taken from the render
+            // without one: a default persona it would add there is not.
+            let absent = system.is_none().then(|| body_for(None)).flatten();
+            return non_empty(vec![(absent.filter(|a| a.trim() == empty.trim()).unwrap_or(empty), false)]);
         };
-        let reference = body_for(sys)?;
-        let body = body_for(CONTENT_STAND_IN)?;
+        let reference = body_for(Some(sys))?;
+        let body = body_for(Some(CONTENT_STAND_IN))?;
         let placed = split_once_exact(&body, CONTENT_STAND_IN).and_then(|(before, after)| {
             [sys, sys.trim()]
                 .into_iter()
@@ -4234,6 +4304,10 @@ impl TextCodec for ChatMlCodec {
                 Piece::Framing("\n</tool_response>"),
             ],
         ))
+    }
+
+    fn render_tool_run(&self, results: &[String]) -> Option<Vec<Vec<u32>>> {
+        Some(self.joined_tool_results(results, self.tool_run_form()?))
     }
 
     fn render_assistant_with_tool_calls(
