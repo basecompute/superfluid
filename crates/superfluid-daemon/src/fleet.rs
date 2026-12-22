@@ -1200,6 +1200,10 @@ impl FleetHead {
                 });
             }
         }
+        let held = chan.finish();
+        if !held.is_empty() {
+            segments.push(FleetSegment { channel: chan.current_channel(), text: codec.decode(&held), tool: None });
+        }
         Ok(segments)
     }
 

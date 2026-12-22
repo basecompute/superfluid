@@ -2656,10 +2656,10 @@ impl Daemon {
         if self.active.lock().expect("active set").contains(&session) {
             return Err(DaemonError::SessionBusy(session));
         }
-        let span = self
-            .codec()
+        let codec = self.codec();
+        let span = codec
             .render_system_full(system.as_deref(), &tool_jsons, kwargs)
-            .ok_or(DaemonError::Protocol("codec has no chat dialect"))?;
+            .ok_or_else(|| render_refusal(&*codec, &[], &tool_jsons, kwargs, "codec has no chat dialect"))?;
         self.store.lock().expect("store").append_message(
             session,
             wal::role::SYSTEM,
@@ -2694,7 +2694,7 @@ impl Daemon {
         span.extend(
             codec
                 .render_system_full(system.as_deref(), &tool_jsons, &serde_json::Map::new())
-                .ok_or(DaemonError::Protocol("codec has no chat dialect"))?,
+                .ok_or_else(|| render_refusal(&*codec, &[], &tool_jsons, &serde_json::Map::new(), "codec has no chat dialect"))?,
         );
         let mut store = self.store.lock().expect("store");
         if !store.session(session)?.tokens.is_empty() {
