@@ -1864,7 +1864,7 @@ pub(crate) fn build_session(
         // none of this request's user messages, or comes after the last one.
         let last_query = req.messages.iter().rposition(|m| m.role == "user");
         for (i, m) in req.messages.iter().enumerate() {
-            append_chat_message(daemon, session, req, m, last_query.is_none_or(|q| i > q))?;
+            append_chat_message(daemon, session, req, m, last_query.is_none_or(|q| i > q), tool_run(&req.messages, i))?;
         }
         return Ok((session, seed_drawn));
     }
@@ -1937,7 +1937,7 @@ pub(crate) fn build_session(
     let skipped = req.messages.len() - rest.len();
     for (i, m) in rest.iter().enumerate() {
         let after_query = last_query.is_some_and(|q| skipped + i > q);
-        append_chat_message(daemon, session, req, m, after_query)?;
+        append_chat_message(daemon, session, req, m, after_query, tool_run(rest, i))?;
     }
     Ok((session, seed_drawn))
 }
@@ -1955,12 +1955,30 @@ pub(crate) fn system_head(req: &ChatRequest) -> Result<(Option<String>, Vec<Stri
     Ok((system, tools))
 }
 
+/// Whether `m` is appended as a tool result; one that carries media goes in as a user turn.
+fn is_tool_result(m: &ChatMessage) -> bool {
+    m.role == "tool"
+        && !m.content.as_ref().and_then(|c| c.as_array()).is_some_and(|parts| {
+            parts
+                .iter()
+                .any(|p| matches!(p.get("type").and_then(|t| t.as_str()), Some("image_url" | "input_audio")))
+        })
+}
+
+fn tool_run(messages: &[ChatMessage], i: usize) -> crate::codec::ToolRun {
+    crate::codec::ToolRun {
+        follows: i > 0 && is_tool_result(&messages[i - 1]),
+        followed: messages.get(i + 1).is_some_and(is_tool_result),
+    }
+}
+
 fn append_chat_message(
     daemon: &Daemon,
     session: u64,
     req: &ChatRequest,
     m: &ChatMessage,
     after_query: bool,
+    run: crate::codec::ToolRun,
 ) -> Result<(), DaemonError> {
     let split = split_content(&m.content)?;
     if !split.images.is_empty() {
@@ -2007,7 +2025,7 @@ fn append_chat_message(
             daemon.append_message(session, role::SYSTEM, content)?;
         }
         "tool" => {
-            daemon.append_tool_history(session, content)?;
+            daemon.append_tool_history(session, content, run)?;
         }
         _ => {
             daemon.append_message(session, role::USER, content)?;

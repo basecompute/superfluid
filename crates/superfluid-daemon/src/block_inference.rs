@@ -37,6 +37,22 @@ pub(crate) enum Block {
         text: String,
     },
 }
+
+/// Whether `m` adds a tool result, which goes in before anything else it holds.
+fn opens_with_results(m: &BlockMessage) -> bool {
+    matches!(&m.content, Content::Blocks(b) if b.iter().any(|x| matches!(x, Block::ToolResult { .. })))
+}
+
+/// Whether `m` adds tool results and nothing after them.
+fn ends_with_results(m: &BlockMessage) -> bool {
+    opens_with_results(m)
+        && matches!(&m.content, Content::Blocks(b) if !b.iter().any(|x| match x {
+            Block::Text(t) => !t.is_empty(),
+            Block::Image(_) | Block::ToolCall { .. } => true,
+            Block::Reasoning(_) | Block::ToolResult { .. } => false,
+        }))
+}
+
 pub(crate) struct Outcome {
     pub generated: GenerateOutcome,
     pub usage: Usage,
@@ -274,8 +290,14 @@ pub(crate) fn build_session(
                         _ => {}
                     }
                 }
-                for content in tool_results {
-                    daemon.append_tool_history(session, content)?;
+                let n = tool_results.len();
+                for (j, content) in tool_results.into_iter().enumerate() {
+                    let run = crate::codec::ToolRun {
+                        follows: j > 0 || (i > 0 && ends_with_results(&req.messages[i - 1])),
+                        followed: j + 1 < n
+                            || (ends_with_results(m) && req.messages.get(i + 1).is_some_and(opens_with_results)),
+                    };
+                    daemon.append_tool_history(session, content, run)?;
                 }
                 if !images.is_empty() {
                     any_image = true;

@@ -3102,10 +3102,13 @@ impl Daemon {
             .collect())
     }
 
+    /// A tool result the client replays, `run` being where it stands among those next to it: the
+    /// caller that says one follows appends that one next.
     pub fn append_tool_history(
         &self,
         session: u64,
         content: String,
+        run: codec::ToolRun,
     ) -> Result<CommittedEvent, DaemonError> {
         if self.active.lock().expect("active set").contains(&session) {
             return Err(DaemonError::SessionBusy(session));
@@ -3113,7 +3116,7 @@ impl Daemon {
         let mut span = self.separator_for(session);
         span.extend(
             self.codec()
-                .render_tool_result("", &content)
+                .render_tool_result_in("", &content, run)
                 .ok_or(DaemonError::Protocol("codec has no tool dialect"))?,
         );
         self.store.lock().expect("store").append_message(
