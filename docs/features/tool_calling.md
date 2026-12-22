@@ -59,6 +59,8 @@ The format is learned at load by rendering one synthetic call through the model'
 
 For wires that write values raw (XML, GLM, ATEM), each argument is typed from the tool's JSON Schema: a `string` property stays a string even when it reads `8080`.
 
+Muse Glimmer addresses a call to the tool by name, so a tool cannot be named `self`, `user` or `commentary`, which are whom its other messages are for: a request that declares one is a 400.
+
 ## Streaming
 
 A streamed call opens with an entry carrying `index`, `id` and `function.name` once the name is known, then `function.arguments` fragments on the same index at token cadence, then `finish_reason: "tool_calls"`. JSON wires stream raw argument bytes. Delimited wires (the `<function=…>` / `<parameter=…>` calls of Qwen3.5 and later, Qwen4 included) stream an argument the tool's schema declares a `string` as the model writes it, so a file's `content` arrives piece by piece; any other argument, and every argument of a request that sent no schema for it, arrives once it closes. Gemma 4 streams a quoted string argument as it is written and any other once it closes. Harmony, GLM and ATEM calls arrive whole once they close. Fragments concatenate to the non-streaming `arguments`.

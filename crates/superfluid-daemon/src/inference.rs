@@ -361,6 +361,12 @@ pub(crate) fn grammar_handle_for(
                 .to_string(),
         ));
     }
+    // Declared tools win over `response_format` unless the request turns them off. A dialect
+    // that leaves a model-chosen call unconstrained has no grammar for it, and the format's
+    // would shut every call out.
+    if !req.tools.is_empty() && *choice != ToolChoice::None {
+        return Ok(None);
+    }
     match schema_of(&req.response_format) {
         None if req
             .response_format
@@ -448,6 +454,42 @@ pub(crate) fn truncate_at_stop(text: &str, stops: &[String]) -> (String, bool) {
     match cut {
         Some(i) => (text[..i].to_string(), true),
         None => (text.to_string(), false),
+    }
+}
+
+#[cfg(test)]
+mod tool_choice_grammar_tests {
+    use super::{grammar_handle_for, ChatRequest, ToolChoice};
+    use crate::{Daemon, EngineHost, SessionStore};
+
+    /// A dialect whose model-chosen call is unconstrained.
+    fn daemon() -> Daemon {
+        static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("superfluid-tool-choice-{}-{n}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = SessionStore::open(&dir.join("wal.log")).unwrap();
+        let host = EngineHost::spawn(|| (superfluid_engine::MockEngine::new(Default::default()), None)).unwrap();
+        Daemon::new(store, host, Box::new(crate::MockCodec), 1)
+    }
+
+    #[test]
+    fn declared_tools_win_over_a_response_format_unless_the_choice_is_none() {
+        let d = daemon();
+        assert!(d.tool_structural_tag(&["{}".to_string()], false).is_none(), "the dialect leaves a model-chosen call free");
+        let req = |tools: bool| -> ChatRequest {
+            let mut v = serde_json::json!({"messages": [], "response_format": {"type": "json_object"}});
+            if tools {
+                v["tools"] = serde_json::json!([{"type": "function", "function": {"name": "get_weather"}}]);
+            }
+            serde_json::from_value(v).unwrap()
+        };
+        let handle = |tools: bool, choice: ToolChoice| grammar_handle_for(&d, &req(tools), &choice);
+        assert!(matches!(handle(false, ToolChoice::Auto), Ok(Some(_))), "no tools: the format binds");
+        assert!(matches!(handle(true, ToolChoice::None), Ok(Some(_))), "tools the request turns off: the format binds");
+        assert!(matches!(handle(true, ToolChoice::Auto), Ok(None)), "the model may call a tool: the format does not shut that out");
+        assert!(matches!(handle(true, ToolChoice::Required), Ok(Some(_))), "a forced call is held to the call's grammar");
+        d.shutdown();
     }
 }
 

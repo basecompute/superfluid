@@ -27,6 +27,19 @@ use crate::wal::{channel, role};
 const CALLS_OPEN: &str = "<atem:function_calls>";
 const CALLS_CLOSE: &str = "</atem:function_calls>";
 
+/// The recipients that are not tools.
+const RECIPIENTS: [&str; 3] = ["self", "user", "commentary"];
+
+/// Why a request that declares these tools cannot be served: a call is addressed to the tool by
+/// name, so one named as a recipient would read as that recipient's message.
+pub(crate) fn tool_named_as_a_recipient(tool_jsons: &[String]) -> Option<String> {
+    let name = declared_functions(tool_jsons)?.into_iter().map(|(name, _)| name).find(|n| RECIPIENTS.contains(&n.as_str()))?;
+    Some(format!(
+        "tool name \"{name}\" is a message recipient in this model's chat format (\"self\", \"user\" and \
+         \"commentary\" are): a call to it would read as that message. Rename the tool."
+    ))
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AtemIds {
     pub start: u32,
@@ -404,11 +417,23 @@ impl TextCodec for AtemCodec {
         system: Option<&str>,
         tool_jsons: &[String],
     ) -> Option<Vec<u32>> {
+        if tool_named_as_a_recipient(tool_jsons).is_some() {
+            return None;
+        }
         let content = system.map(str::to_string).unwrap_or_else(|| {
             "You are a helpful AI assistant.\nKnowledge cutoff: 2026-01-04.".to_string()
         });
         let tail = self.system_tail(tool_jsons);
         Some(self.turn(&[("system", false)], &[(&content, true), (&tail, false)]))
+    }
+
+    fn template_refusal(
+        &self,
+        _messages: &[crate::codec::ChatMessage],
+        tools: &[String],
+        _kwargs: &serde_json::Map<String, serde_json::Value>,
+    ) -> Option<String> {
+        tool_named_as_a_recipient(tools)
     }
 
     fn render_tool_result(&self, name: &str, content: &str) -> Option<Vec<u32>> {
@@ -484,25 +509,33 @@ impl TextCodec for AtemCodec {
 
 /// The one call of a message, its values read as the tool declares them: a value is written bare,
 /// so only the schema tells the string `90210` from the number.
+///
+/// A value ends where the template ends one and the forced call's grammar holds it to: at the
+/// close tag that ends its line, so a string may hold a close tag inside a line. A call written
+/// without those line breaks is read with each value ending at its first close tag.
 pub(crate) fn parse_atem_call(raw: &str, schemas: Option<&ToolSchemas>) -> Option<(String, String)> {
+    const PARAMETER_CLOSE: &str = "</atem:parameter>";
+    parse_call_with_values_closed_by(raw, schemas, "</atem:parameter>\n")
+        .or_else(|| parse_call_with_values_closed_by(raw, schemas, PARAMETER_CLOSE))
+}
+
+fn parse_call_with_values_closed_by(raw: &str, schemas: Option<&ToolSchemas>, close: &str) -> Option<(String, String)> {
     const INVOKE: &str = "<atem:invoke name=\"";
     const PARAMETER: &str = "<atem:parameter name=\"";
-    const PARAMETER_CLOSE: &str = "</atem:parameter>";
     let (_, body) = raw.split_once(INVOKE)?;
     let (name, mut rest) = body.split_once("\">")?;
     let root = schemas.and_then(|s| s.params(name)).unwrap_or(&serde_json::Value::Null);
     let mut args = serde_json::Map::new();
     while let Some(param) = rest.trim_start().strip_prefix(PARAMETER) {
         let (key, value) = param.split_once("\">")?;
-        let (value, after) = value.split_once(PARAMETER_CLOSE)?;
+        let (value, after) = value.split_once(close)?;
         let prop = schemas.and_then(|s| s.property(name, key));
         args.insert(key.to_string(), crate::codec::glm_value(value, prop, root));
         rest = after;
     }
-    // Left over: the frame's close, or nothing where the output was cut there. A second call, or
-    // text after a value that held the close tag, is not this call's.
-    let rest = rest.trim_start();
-    let rest = rest.strip_prefix("</atem:invoke>").unwrap_or(rest).trim_start();
+    // The model closed the invocation: one it stopped inside is not a call to run. Left over is
+    // the frame's close and nothing else; a second call is not this call's.
+    let rest = rest.trim_start().strip_prefix("</atem:invoke>")?.trim_start();
     let rest = rest.strip_prefix(CALLS_CLOSE).unwrap_or(rest);
     rest.trim().is_empty().then(|| (name.to_string(), serde_json::Value::Object(args).to_string()))
 }
@@ -539,16 +572,21 @@ impl AtemChannelizer {
         }
         State::Body(match words.find_map(|w| w.strip_prefix("to=")) {
             Some("self") => channel::REASONING,
-            Some("user" | "commentary") | None => channel::TEXT,
+            Some("") | None => channel::TEXT,
+            Some(to) if RECIPIENTS.contains(&to) => channel::TEXT,
             Some(_) => channel::TOOL_CALL,
         })
     }
 
-    /// Whether `header` is a recipient, which is one word, or may still become one.
+    /// Whether `header` is a recipient, or may still become one: `to=` and one word, with nothing
+    /// after the word but the spaces a model may leave before `<|message|>`.
     fn may_name_a_recipient(header: &[u8]) -> bool {
         let header = header.trim_ascii_start();
         match header.strip_prefix(b"to=") {
-            Some(recipient) => !recipient.iter().any(u8::is_ascii_whitespace),
+            Some(rest) => {
+                let word = rest.iter().position(u8::is_ascii_whitespace).unwrap_or(rest.len());
+                (word > 0 || rest.is_empty()) && rest[word..].iter().all(u8::is_ascii_whitespace)
+            }
             None => b"to=".starts_with(header),
         }
     }
@@ -628,6 +666,18 @@ impl Channelizer for AtemChannelizer {
         }
     }
 
+    /// Output that stopped while its first tokens were still held, at the token limit: text.
+    fn finish(&mut self) -> Vec<u32> {
+        match &mut self.state {
+            State::Open { held, .. } => {
+                let held = std::mem::take(held);
+                self.state = State::Body(channel::TEXT);
+                held
+            }
+            _ => Vec::new(),
+        }
+    }
+
     // `prime` stays the default no-op: a forced call opens with its header too, and the header
     // says what the message is.
 }
@@ -683,8 +733,46 @@ mod tests {
                    </atem:invoke>\n<atem:invoke name=\"g\">\n<atem:parameter name=\"a\">2</atem:parameter>\n\
                    </atem:invoke>\n</atem:function_calls>";
         assert!(parse_atem_call(two, None).is_none());
-        let holds_the_close_tag = "<atem:invoke name=\"f\">\n<atem:parameter name=\"a\">x</atem:parameter> y</atem:parameter>\n</atem:invoke>";
-        assert!(parse_atem_call(holds_the_close_tag, None).is_none(), "a cut value is not passed on as the whole");
+    }
+
+    #[test]
+    fn a_value_ends_at_the_close_tag_that_ends_its_line() {
+        let value = |raw: &str| -> Option<serde_json::Value> {
+            let (_, args) = parse_atem_call(raw, None)?;
+            Some(serde_json::from_str::<serde_json::Value>(&args).unwrap()["a"].clone())
+        };
+        let in_a_line = "<atem:invoke name=\"f\">\n<atem:parameter name=\"a\">x</atem:parameter> y</atem:parameter>\n</atem:invoke>";
+        assert_eq!(value(in_a_line), Some(serde_json::json!("x</atem:parameter> y")));
+        let markup = "<atem:invoke name=\"f\">\n<atem:parameter name=\"a\">x</atem:parameter><atem:parameter name=\"b\">y</atem:parameter>\n</atem:invoke>";
+        assert_eq!(value(markup), Some(serde_json::json!("x</atem:parameter><atem:parameter name=\"b\">y")));
+        // Written without the line breaks, each value ends at its first close tag.
+        let packed = "<atem:invoke name=\"f\"><atem:parameter name=\"a\">x</atem:parameter><atem:parameter name=\"b\">y</atem:parameter></atem:invoke>";
+        assert_eq!(parse_atem_call(packed, None), Some(("f".into(), "{\"a\":\"x\",\"b\":\"y\"}".into())));
+        let cut_in_a_value = "<atem:invoke name=\"f\"><atem:parameter name=\"a\">x</atem:parameter> y</atem:parameter></atem:invoke>";
+        assert!(parse_atem_call(cut_in_a_value, None).is_none(), "a cut value is not passed on as the whole");
+    }
+
+    #[test]
+    fn an_invocation_the_model_did_not_close_is_no_call() {
+        let open = "<atem:function_calls>\n<atem:invoke name=\"f\">";
+        let one = format!("{open}\n<atem:parameter name=\"a\">1</atem:parameter>\n");
+        for cut in [open, &format!("{open}\n"), &one, &format!("{one}</atem:function_calls>")] {
+            assert!(parse_atem_call(cut, None).is_none(), "{cut:?}");
+        }
+        for closed in [format!("{open}</atem:invoke>"), format!("{one}</atem:invoke>"), format!("{one}</atem:invoke>\n</atem:function_calls>")] {
+            assert!(parse_atem_call(&closed, None).is_some(), "{closed:?}");
+        }
+    }
+
+    #[test]
+    fn a_tool_named_as_a_recipient_is_named_in_the_refusal() {
+        let tool = |name: &str| serde_json::json!({"type": "function", "function": {"name": name}}).to_string();
+        assert_eq!(tool_named_as_a_recipient(&[tool("get_weather"), tool("self.check"), tool("users")]), None);
+        assert_eq!(tool_named_as_a_recipient(&[]), None);
+        for name in RECIPIENTS {
+            let why = tool_named_as_a_recipient(&[tool("get_weather"), tool(name)]).expect(name);
+            assert!(why.starts_with(&format!("tool name \"{name}\"")), "{why}");
+        }
     }
 
     #[test]

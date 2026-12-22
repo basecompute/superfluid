@@ -335,6 +335,10 @@ impl Drop for Stack {
 }
 
 fn stack(template: &'static str, model_writes: &str) -> Stack {
+    stack_over(auto(template), model_writes)
+}
+
+fn stack_over(codec: Box<dyn TextCodec + Send + Sync>, model_writes: &str) -> Stack {
     let script = script(model_writes);
     static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let dir = std::env::temp_dir().join(format!(
@@ -349,7 +353,7 @@ fn stack(template: &'static str, model_writes: &str) -> Stack {
         (MockEngine::new(cfg), None)
     })
     .expect("spawn");
-    let daemon = Arc::new(Daemon::new(store, host, auto(template), 8));
+    let daemon = Arc::new(Daemon::new(store, host, codec, 8));
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     let served = Arc::clone(&daemon);
@@ -360,6 +364,13 @@ fn stack(template: &'static str, model_writes: &str) -> Stack {
 }
 
 fn post(addr: SocketAddr, path: &str, body: &serde_json::Value) -> String {
+    let (status, payload) = post_any(addr, path, body);
+    assert_eq!(status, 200, "{payload}");
+    payload
+}
+
+/// The status and the body, whatever the status.
+fn post_any(addr: SocketAddr, path: &str, body: &serde_json::Value) -> (u16, String) {
     let body = body.to_string();
     let mut s = TcpStream::connect(addr).unwrap();
     write!(
@@ -371,9 +382,9 @@ fn post(addr: SocketAddr, path: &str, body: &serde_json::Value) -> String {
     let mut raw = String::new();
     s.read_to_string(&mut raw).unwrap();
     let (head, payload) = raw.split_once("\r\n\r\n").expect("header split");
-    assert!(head.starts_with("HTTP/1.1 200"), "{raw}");
+    let status: u16 = head.split_whitespace().nth(1).and_then(|s| s.parse().ok()).expect("a status line");
     if !head.to_ascii_lowercase().contains("transfer-encoding: chunked") {
-        return payload.to_string();
+        return (status, payload.to_string());
     }
     let mut out = String::new();
     let mut rest = payload;
@@ -385,7 +396,59 @@ fn post(addr: SocketAddr, path: &str, body: &serde_json::Value) -> String {
         out.push_str(&tail[..size]);
         rest = &tail[size + 2..];
     }
-    out
+    (status, out)
+}
+
+fn sse(raw: &str) -> Vec<serde_json::Value> {
+    raw.lines()
+        .filter_map(|l| l.strip_prefix("data: "))
+        .filter(|d| *d != "[DONE]")
+        .map(|d| serde_json::from_str(d).expect("SSE data is JSON"))
+        .collect()
+}
+
+/// A chat reply, streamed or not as `body` asks, as a client reads it.
+struct Reply {
+    content: String,
+    reasoning: String,
+    calls: Vec<(String, serde_json::Value)>,
+    finish: String,
+}
+
+fn reply(s: &Stack, body: &serde_json::Value) -> Reply {
+    let raw = post(s.addr, "/v1/chat/completions", body);
+    let args = |a: &str| serde_json::from_str(a).unwrap_or_else(|e| panic!("arguments {a:?}: {e}: {raw}"));
+    if body["stream"] != true {
+        let v: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        let msg = &v["choices"][0]["message"];
+        let text = |k: &str| msg[k].as_str().unwrap_or_default().to_string();
+        let calls = msg["tool_calls"].as_array().into_iter().flatten();
+        return Reply {
+            content: text("content"),
+            reasoning: text("reasoning_content"),
+            calls: calls
+                .map(|c| (c["function"]["name"].as_str().unwrap().to_string(), args(c["function"]["arguments"].as_str().unwrap())))
+                .collect(),
+            finish: v["choices"][0]["finish_reason"].as_str().unwrap_or_default().to_string(),
+        };
+    }
+    let events = sse(&raw);
+    let text = |k: &str| -> String { events.iter().filter_map(|e| e["choices"][0]["delta"][k].as_str()).collect() };
+    let entries: Vec<&serde_json::Value> =
+        events.iter().filter_map(|e| e["choices"][0]["delta"]["tool_calls"].as_array()).flatten().collect();
+    let mut calls = Vec::new();
+    for i in 0.. {
+        let of: Vec<_> = entries.iter().filter(|e| e["index"] == i).collect();
+        let Some(first) = of.first() else { break };
+        let written: String = of.iter().filter_map(|e| e["function"]["arguments"].as_str()).collect();
+        calls.push((first["function"]["name"].as_str().unwrap_or_default().to_string(), args(&written)));
+    }
+    Reply {
+        content: text("content"),
+        reasoning: text("reasoning_content"),
+        calls,
+        finish: events.iter().rev().find_map(|e| e["choices"][0]["finish_reason"].as_str()).unwrap_or_default().to_string(),
+    }
 }
 
 fn chat_body(stream: bool) -> serde_json::Value {
@@ -455,12 +518,7 @@ fn a_declared_string_stays_a_string() {
 fn a_stream_keeps_the_frame_out_of_every_field() {
     let s = stack(V1_5, &format!("{THINKING}{PREAMBLE}{}<|eom|><|start|>assistant{}<|eot|>", call("Paris"), call("Rome")));
     let raw = post(s.addr, "/v1/chat/completions", &chat_body(true));
-    let events: Vec<serde_json::Value> = raw
-        .lines()
-        .filter_map(|l| l.strip_prefix("data: "))
-        .filter(|d| *d != "[DONE]")
-        .map(|d| serde_json::from_str(d).expect("SSE data is JSON"))
-        .collect();
+    let events = sse(&raw);
     let field = |k: &str| -> String { events.iter().filter_map(|e| e["choices"][0]["delta"][k].as_str()).collect() };
     assert_eq!(field("reasoning_content"), "The user wants the weather.", "{raw}");
     assert_eq!(field("content"), "Checking both.", "{raw}");
@@ -526,5 +584,120 @@ fn a_call_round_trips_through_the_template() {
         let text = codec.decode(&got);
         let want = format!("<|start|>assistant{}<|eot|><|start|>assistant", call("Paris"));
         assert!(text.ends_with(&want), "{text}");
+    }
+}
+
+// What a review of this found.
+
+const NOW: &str = r#"{"type":"function","function":{"name":"now","description":"The time.","parameters":{"type":"object","properties":{}}}}"#;
+const WRITE: &str = r#"{"type":"function","function":{"name":"write","parameters":{"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"}},"required":["path","content"]}}}"#;
+
+fn with_tools(stream: bool, tools: &[&str]) -> serde_json::Value {
+    let mut body = chat_body(stream);
+    body["tools"] = tools.iter().map(|t| serde_json::from_str::<serde_json::Value>(t).unwrap()).collect();
+    body
+}
+
+#[test]
+fn a_call_the_model_did_not_close_is_not_a_tool_call() {
+    let opener = " to=get_weather<|message|><atem:function_calls>\n<atem:invoke name=\"get_weather\">";
+    let one_of_two = format!("{opener}\n<atem:parameter name=\"city\">Paris</atem:parameter>\n");
+    for template in [V1_0, V1_5] {
+        for written in [opener, &one_of_two] {
+            for stream in [false, true] {
+                let s = stack(template, &format!("{written}<|eot|>"));
+                let r = reply(&s, &chat_body(stream));
+                assert_eq!(r.calls, [], "a call cut short is not one to run: {written:?}, stream {stream}");
+                assert_eq!(r.finish, "stop", "{written:?}, stream {stream}");
+                assert!(r.content.contains("<atem:invoke name=\"get_weather\">"), "what was written is not lost: {:?}", r.content);
+            }
+        }
+        for stream in [false, true] {
+            let closed = " to=now<|message|><atem:function_calls>\n<atem:invoke name=\"now\">\n</atem:invoke>\n</atem:function_calls><|eot|>";
+            let r = reply(&stack(template, closed), &with_tools(stream, &[WEATHER, NOW]));
+            assert_eq!(r.calls, [("now".to_string(), serde_json::json!({}))], "a closed call with no arguments, stream {stream}");
+            assert_eq!(r.finish, "tool_calls");
+        }
+    }
+}
+
+#[test]
+fn a_space_after_the_recipient_is_still_its_header() {
+    for template in [V1_0, V1_5] {
+        let written = " to=self <|message|>Notes.<|eom|><|start|>assistant to=user <|message|>Hi<|eot|>";
+        assert_eq!(channels(template, written), [(channel::REASONING, "Notes.".into()), (channel::TEXT, "Hi".into())]);
+        for stream in [false, true] {
+            let r = reply(&stack(template, written), &chat_body(stream));
+            assert_eq!((r.reasoning.as_str(), r.content.as_str()), ("Notes.", "Hi"), "stream {stream}");
+        }
+        // Text that only starts like a recipient is text once a second word follows it.
+        for text in ["to=x is an assignment", " to=x  is", "to= x", " to=\nx"] {
+            assert_eq!(channels(template, &format!("{text}<|end_of_text|>")), [(channel::TEXT, text.into())]);
+        }
+    }
+}
+
+#[test]
+fn raw_text_cut_at_the_token_limit_is_kept() {
+    // The script goes on past the limit: no end token flushes what is held.
+    for (written, limit) in [("tomorrow", 1), ("tomorrow", 2), (" to=value and more", 9)] {
+        for stream in [false, true] {
+            let s = stack(V1_5, written);
+            let body = serde_json::json!({"model": "muse", "prompt": "Once", "max_tokens": limit, "temperature": 0, "stream": stream});
+            let raw = post(s.addr, "/v1/completions", &body);
+            let chunks = if stream { sse(&raw) } else { vec![serde_json::from_str(&raw).unwrap()] };
+            let text: String = chunks.iter().filter_map(|c| c["choices"][0]["text"].as_str()).collect();
+            assert_eq!(text, &written[..limit], "stream {stream}: {raw}");
+            let finish = chunks.iter().rev().find_map(|c| c["choices"][0]["finish_reason"].as_str());
+            assert_eq!(finish, Some("length"), "{raw}");
+        }
+    }
+}
+
+#[test]
+fn a_string_holding_the_close_tag_comes_back_whole() {
+    // What the forced call's grammar admits (tests/atem_grammar.rs): the value ends at the close
+    // tag that ends its line.
+    let content = "Use </atem:parameter> as a close tag";
+    let written = format!(
+        " to=write<|message|><atem:function_calls>\n<atem:invoke name=\"write\">\n\
+         <atem:parameter name=\"path\">a.md</atem:parameter>\n\
+         <atem:parameter name=\"content\">{content}</atem:parameter>\n</atem:invoke>\n</atem:function_calls><|eot|>"
+    );
+    for template in [V1_0, V1_5] {
+        for stream in [false, true] {
+            let mut body = with_tools(stream, &[WRITE]);
+            body["tool_choice"] = "required".into();
+            let r = reply(&stack(template, &written), &body);
+            assert_eq!(r.calls, [("write".to_string(), serde_json::json!({"path": "a.md", "content": content}))], "{:?}", r.content);
+            assert_eq!(r.content, "");
+        }
+    }
+}
+
+#[test]
+fn a_tool_named_as_a_recipient_is_refused_by_name() {
+    let tool = |name: &str| format!(r#"{{"type":"function","function":{{"name":"{name}","parameters":{{"type":"object","properties":{{}}}}}}}}"#);
+    type Codec = fn() -> Box<dyn TextCodec + Send + Sync>;
+    let codecs: [(&str, Codec); 3] = [
+        ("1.0", || auto(V1_0)),
+        ("1.5", || auto(V1_5)),
+        ("1.0 as --dialect atem", || superfluid_daemon::atem::atem_dialect(Arc::new(MuseTok(V1_0))).unwrap().0),
+    ];
+    for (which, codec) in codecs {
+        for name in ["self", "user", "commentary"] {
+            for choice in ["auto", "required"] {
+                let s = stack_over(codec(), " to=user<|message|>Hi<|eot|>");
+                let mut body = with_tools(false, &[WEATHER, &tool(name)]);
+                body["tool_choice"] = choice.into();
+                let (status, payload) = post_any(s.addr, "/v1/chat/completions", &body);
+                assert_eq!(status, 400, "{which}, a tool named {name}, {choice}: {payload}");
+                assert!(payload.contains(&format!("\\\"{name}\\\"")) && payload.contains("recipient"), "{which}: {payload}");
+            }
+        }
+        // A name that only starts as one is a tool's.
+        let s = stack_over(codec(), " to=user<|message|>Hi<|eot|>");
+        let (status, payload) = post_any(s.addr, "/v1/chat/completions", &with_tools(false, &[&tool("self_check"), &tool("user.lookup")]));
+        assert_eq!(status, 200, "{which}: {payload}");
     }
 }

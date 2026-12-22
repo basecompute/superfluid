@@ -2156,6 +2156,11 @@ pub trait Channelizer: Send {
     fn split(&mut self, tokens: &[u32]) -> Vec<Run>;
     fn current_channel(&self) -> u32;
     fn prime(&mut self, _channel: u32) {}
+    /// The text tokens `split` took into a span and still holds back, for output that ends
+    /// there with no token that would settle them. They read on `current_channel` after this.
+    fn finish(&mut self) -> Vec<u32> {
+        Vec::new()
+    }
 }
 
 pub mod fim_mode {

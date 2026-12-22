@@ -357,8 +357,18 @@ impl LaneOutput {
         }
     }
 
-    pub fn provisional_flush(&mut self, bus: &SessionBus, session: u64, events: &Sender<LaneEvent>) {
-        let text = self.disp_utf8.flush();
+    pub fn provisional_flush(
+        &mut self,
+        codec: &Arc<dyn TextCodec + Send + Sync>,
+        bus: &SessionBus,
+        session: u64,
+        events: &Sender<LaneEvent>,
+    ) {
+        let mut text = String::new();
+        for t in self.disp_seg.finish() {
+            text.push_str(&self.disp_utf8.push(&codec.token_bytes(t)));
+        }
+        text.push_str(&self.disp_utf8.flush());
         if text.is_empty() {
             return;
         }
@@ -383,8 +393,12 @@ impl LaneOutput {
         fin: u32,
         quiet: bool,
     ) -> Result<(), DaemonError> {
-        self.provisional_flush(sink.bus, session, events);
-        let text = self.utf8.flush();
+        self.provisional_flush(sink.codec, sink.bus, session, events);
+        let mut text = String::new();
+        for t in self.seg.finish() {
+            text.push_str(&self.utf8.push(&sink.codec.token_bytes(t)));
+        }
+        text.push_str(&self.utf8.flush());
         let e = sink.store.lock().expect("store").commit_generated(
             session,
             Vec::new(),
@@ -413,9 +427,15 @@ impl LaneOutput {
         schemas: Option<&crate::codec::ToolSchemas>,
     ) -> Result<bool, DaemonError> {
         if terminal {
-            self.provisional_flush(sink.bus, session, events);
+            self.provisional_flush(sink.codec, sink.bus, session, events);
         }
-        let runs = self.seg.split(tokens);
+        let mut runs = self.seg.split(tokens);
+        if terminal {
+            let held = self.seg.finish();
+            if !held.is_empty() {
+                runs.push(crate::codec::Run { span: Vec::new(), text: held, channel: self.seg.current_channel(), closes: false });
+            }
+        }
         let n_runs = runs.len().max(1);
         for (i, run) in runs.into_iter().enumerate() {
             let last = i + 1 == n_runs;

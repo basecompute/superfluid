@@ -415,6 +415,9 @@ impl TemplateCodec {
         add_generation_prompt: bool,
         kwargs: &serde_json::Map<String, serde_json::Value>,
     ) -> Result<String, minijinja::Error> {
+        if let Some(why) = self.atem.and_then(|_| crate::atem::tool_named_as_a_recipient(tools)) {
+            return Err(minijinja::Error::new(minijinja::ErrorKind::InvalidOperation, why));
+        }
         let tool_vals: Vec<Value> = tools
             .iter()
             .filter_map(|t| serde_json::from_str::<serde_json::Value>(t).ok())

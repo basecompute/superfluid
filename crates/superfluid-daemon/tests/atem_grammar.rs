@@ -112,6 +112,20 @@ fn a_forced_call_is_written_in_the_models_frame() {
 }
 
 #[test]
+fn a_string_the_grammar_admits_is_the_string_the_call_is_read_with() {
+    let tools = [r#"{"type":"function","function":{"name":"write","parameters":{"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"}},"required":["path","content"]}}}"#.to_string()];
+    let schemas = superfluid_daemon::codec::ToolSchemas::from_jsons(&tools);
+    for content in ["Use </atem:parameter> as a close tag", "</atem:parameter></atem:invoke>", "a</atem:parameter> <atem:parameter name=\"path\">b"] {
+        let written = call("write", "write", &format!("{}{}", param("path", "a.md"), param("content", content)));
+        check(|ids| forced_call_tag(ids, &tools), std::slice::from_ref(&written), &[]);
+        let body = written.split_once("<|message|>").unwrap().1;
+        let (name, args) = superfluid_daemon::codec::ToolEnvelope::Atem.parse_call(body, Some(&schemas)).expect("the call parses");
+        let args: serde_json::Value = serde_json::from_str(&args).unwrap();
+        assert_eq!((name.as_str(), args), ("write", serde_json::json!({"path": "a.md", "content": content})));
+    }
+}
+
+#[test]
 fn a_response_format_binds_the_answer_after_the_reasoning() {
     let schema = r#"{"type":"object","properties":{"a":{"type":"integer"}},"required":["a"],"additionalProperties":false}"#;
     check(
