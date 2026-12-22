@@ -2656,10 +2656,10 @@ impl Daemon {
         if self.active.lock().expect("active set").contains(&session) {
             return Err(DaemonError::SessionBusy(session));
         }
-        let span = self
-            .codec()
+        let codec = self.codec();
+        let span = codec
             .render_system_full(system.as_deref(), &tool_jsons, kwargs)
-            .ok_or(DaemonError::Protocol("codec has no chat dialect"))?;
+            .ok_or_else(|| render_refusal(&*codec, &[], &tool_jsons, kwargs, "codec has no chat dialect"))?;
         self.store.lock().expect("store").append_message(
             session,
             wal::role::SYSTEM,
@@ -2694,7 +2694,7 @@ impl Daemon {
         span.extend(
             codec
                 .render_system_full(system.as_deref(), &tool_jsons, &serde_json::Map::new())
-                .ok_or(DaemonError::Protocol("codec has no chat dialect"))?,
+                .ok_or_else(|| render_refusal(&*codec, &[], &tool_jsons, &serde_json::Map::new(), "codec has no chat dialect"))?,
         );
         let mut store = self.store.lock().expect("store");
         if !store.session(session)?.tokens.is_empty() {
@@ -3102,6 +3102,7 @@ impl Daemon {
             .collect())
     }
 
+    /// One tool result the client replays. For several in a row, `append_tool_history_run`.
     pub fn append_tool_history(
         &self,
         session: u64,
@@ -3122,6 +3123,43 @@ impl Daemon {
             content,
             span,
         )
+    }
+
+    /// Tool results the client replays one after another. Where the model's template gives them one
+    /// turn they are one event, so that no fork, trim or rebase can end inside the turn. Returns
+    /// where in the session's stream each result ends.
+    pub fn append_tool_history_run(&self, session: u64, results: Vec<String>) -> Result<Vec<usize>, DaemonError> {
+        if self.active.lock().expect("active set").contains(&session) {
+            return Err(DaemonError::SessionBusy(session));
+        }
+        let joined = if results.len() > 1 { self.codec().render_tool_run(&results) } else { None };
+        // The parts of each event's span, one for each result it holds.
+        let events: Vec<(String, Vec<Vec<u32>>)> = match joined {
+            Some(parts) => vec![(results.join("\n"), parts)],
+            None => results
+                .into_iter()
+                .map(|content| {
+                    let span = self
+                        .codec()
+                        .render_tool_result("", &content)
+                        .ok_or(DaemonError::Protocol("codec has no tool dialect"))?;
+                    Ok((content, vec![span]))
+                })
+                .collect::<Result<_, DaemonError>>()?,
+        };
+        let mut ends = Vec::new();
+        for (text, parts) in events {
+            let mut span = self.separator_for(session);
+            let mut store = self.store.lock().expect("store");
+            let mut end = store.session(session)?.tokens.len() + span.len();
+            for part in parts {
+                end += part.len();
+                ends.push(end);
+                span.extend(part);
+            }
+            store.append_message(session, wal::role::TOOL, text, span)?;
+        }
+        Ok(ends)
     }
 
     pub fn open_tool_calls(

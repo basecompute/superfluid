@@ -208,6 +208,12 @@ pub trait TextCodec: Send {
         None
     }
 
+    /// The one turn a template gives several tool results in a row, as the part of it each result
+    /// adds; `None` where each result is a turn of its own.
+    fn render_tool_run(&self, _results: &[String]) -> Option<Vec<Vec<u32>>> {
+        None
+    }
+
     fn render_assistant_with_tool_calls(
         &self,
         _content: &str,
@@ -1376,7 +1382,7 @@ fn declared_value(
     }
 }
 
-fn glm_value(raw: &str, prop: Option<&serde_json::Value>, root: &serde_json::Value) -> serde_json::Value {
+pub(crate) fn glm_value(raw: &str, prop: Option<&serde_json::Value>, root: &serde_json::Value) -> serde_json::Value {
     declared_value(raw, prop, root, StringUnion::Typed)
 }
 
@@ -1635,40 +1641,44 @@ fn gemma_value_format(schema: &serde_json::Value, quote: Option<u32>) -> serde_j
     }
 }
 
-fn atem_call_body_format(name: &str, params: &serde_json::Value) -> serde_json::Value {
-    let props = params.get("properties").and_then(|p| p.as_object());
-    let required: Vec<String> = params
+/// An ATEM call between `<atem:function_calls>` and its close, as the model's template writes one.
+/// A value is written bare up to its close tag, so a string may hold any text but that tag:
+/// `parse_atem_call` ends the value there.
+pub(crate) fn atem_call_body_format(name: &str, params: &serde_json::Value) -> serde_json::Value {
+    let args = resolve_local_ref(params, params);
+    let props = args.get("properties").and_then(|p| p.as_object());
+    let required: Vec<&str> = args
         .get("required")
         .and_then(|r| r.as_array())
-        .map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect())
+        .map(|a| a.iter().filter_map(|v| v.as_str()).collect())
         .unwrap_or_default();
-    let param = |key: &str| -> serde_json::Value {
-        let schema = props
-            .and_then(|p| p.get(key))
-            .cloned()
-            .unwrap_or_else(|| serde_json::json!({ "type": "string" }));
+    let param = |key: &str, schema: Option<&serde_json::Value>| {
         serde_json::json!({
             "type": "sequence",
             "elements": [
-                { "type": "const_string", "value": format!("<atem:parameter name=\"{key}\">") },
-                value_format(&schema, ATEM_STRING),
-                { "type": "const_string", "value": "</atem:parameter>\n" },
+                {
+                    "type": "tag",
+                    "begin": format!("<atem:parameter name=\"{key}\">"),
+                    "content": glm_value_format(schema, params),
+                    "end": "</atem:parameter>",
+                },
+                { "type": "const_string", "value": "\n" },
             ]
         })
     };
-    let all: Vec<String> = props.map(|p| p.keys().cloned().collect()).unwrap_or_default();
-
     let mut elements = vec![serde_json::json!({
         "type": "const_string",
         "value": format!("\n<atem:invoke name=\"{name}\">\n"),
     })];
-    for key in &all {
-        let e = param(key);
-        if required.contains(key) {
-            elements.push(e);
+    for (key, schema) in props.into_iter().flatten() {
+        if required.contains(&key.as_str()) {
+            elements.push(param(key, Some(schema)));
         } else {
-            elements.push(serde_json::json!({ "type": "optional", "content": e }));
+            elements.push(serde_json::json!({ "type": "optional", "content": param(key, Some(schema)) }));
         }
+    }
+    for key in required.iter().filter(|k| !props.is_some_and(|p| p.contains_key(**k))) {
+        elements.push(param(key, None));
     }
     elements.push(serde_json::json!({ "type": "const_string", "value": "</atem:invoke>\n" }));
     serde_json::json!({ "type": "sequence", "elements": elements })
@@ -1760,7 +1770,7 @@ impl ToolEnvelope {
     pub fn parse_call(&self, raw: &str, schemas: Option<&ToolSchemas>) -> Option<(String, String)> {
         match self {
             ToolEnvelope::Json => parse_json_tool_call(raw),
-            ToolEnvelope::Atem => crate::atem::parse_atem_call(raw),
+            ToolEnvelope::Atem => crate::atem::parse_atem_call(raw, schemas),
             ToolEnvelope::Harmony => crate::harmony::parse_harmony_tool_call(raw),
             ToolEnvelope::Gemma => parse_gemma_tool_call(raw),
             ToolEnvelope::Glm => parse_glm_tool_call(raw, schemas),
@@ -2066,6 +2076,9 @@ impl TextCodec for WithToolEnvelope {
     fn render_tool_result(&self, name: &str, content: &str) -> Option<Vec<u32>> {
         self.inner.render_tool_result(name, content)
     }
+    fn render_tool_run(&self, results: &[String]) -> Option<Vec<Vec<u32>>> {
+        self.inner.render_tool_run(results)
+    }
     fn render_assistant_with_tool_calls(
         &self,
         content: &str,
@@ -2159,6 +2172,11 @@ pub trait Channelizer: Send {
     fn split(&mut self, tokens: &[u32]) -> Vec<Run>;
     fn current_channel(&self) -> u32;
     fn prime(&mut self, _channel: u32) {}
+    /// The text tokens `split` took into a span and still holds back, for output that ends
+    /// there with no token that would settle them. They read on `current_channel` after this.
+    fn finish(&mut self) -> Vec<u32> {
+        Vec::new()
+    }
 }
 
 pub mod fim_mode {
@@ -3571,6 +3589,14 @@ pub struct ChatMlCodec {
     assistant_openers: std::sync::OnceLock<AssistantOpeners>,
     /// Whether the template trims a message's content before placing it.
     trims_content: std::sync::OnceLock<bool>,
+    tool_run: std::sync::OnceLock<Option<ToolRunForm>>,
+}
+
+/// How a template that gives consecutive tool results one turn places each: as it is or trimmed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ToolRunForm {
+    AsIs,
+    Trimmed,
 }
 
 /// See `ChatMlCodec::assistant_openers`. Qwen3.5 opens only a turn no
@@ -3628,6 +3654,7 @@ impl ChatMlCodec {
             thinking_switch: false,
             assistant_openers: std::sync::OnceLock::new(),
             trims_content: std::sync::OnceLock::new(),
+            tool_run: std::sync::OnceLock::new(),
         };
         codec.think = codec.derive_think_suffixes().unwrap_or_else(|| codec.assumed_think_suffixes());
         codec.thinking_switch = thinking_switch_changes(|msgs, tools, on| {
@@ -3782,6 +3809,54 @@ impl ChatMlCodec {
         })
     }
 
+    /// Tool results that share a user turn: the first opens it, the last closes it.
+    fn joined_tool_results(&self, results: &[String], form: ToolRunForm) -> Vec<Vec<u32>> {
+        let mut spans: Vec<Vec<u32>> = results
+            .iter()
+            .enumerate()
+            .map(|(i, content)| {
+                let (mut span, open) = match i {
+                    0 => (vec![self.im_start], "user\n<tool_response>\n"),
+                    _ => (Vec::new(), "\n<tool_response>\n"),
+                };
+                let content = match form {
+                    ToolRunForm::AsIs => content.as_str(),
+                    ToolRunForm::Trimmed => content.trim(),
+                };
+                span.extend(self.inner.encode_pieces(&[(open, false), (content, true), ("\n</tool_response>", false)]));
+                span
+            })
+            .collect();
+        if let Some(last) = spans.last_mut() {
+            last.extend([self.im_end, self.newline]);
+        }
+        spans
+    }
+
+    /// How the template joins consecutive tool results, where it does so in the very tokens
+    /// `joined_tool_results` makes. Without a template each keeps a turn of its own.
+    fn tool_run_form(&self) -> Option<ToolRunForm> {
+        *self.tool_run.get_or_init(|| {
+            let t = self.template.as_deref()?;
+            let results = ["\n one \n".to_string(), " two\n\n".to_string()];
+            let id = |i: usize| format!("call_{i}");
+            let mut calling = ChatMessage::new(crate::wal::role::ASSISTANT, "");
+            calling.tool_calls = (0..results.len())
+                .map(|i| ToolCallMsg { id: id(i), name: "probe".into(), arguments: "{}".into() })
+                .collect();
+            let mut msgs = vec![ChatMessage::new(crate::wal::role::USER, "x"), calling];
+            msgs.extend(results.iter().enumerate().map(|(i, r)| ChatMessage {
+                tool_call_id: Some(id(i)),
+                name: Some("probe".into()),
+                ..ChatMessage::new(crate::wal::role::TOOL, r.as_str())
+            }));
+            let turns = t.render_turns_structured(&msgs, &[])?;
+            [ToolRunForm::AsIs, ToolRunForm::Trimmed]
+                .into_iter()
+                .find(|form| turns.ends_with(&self.joined_tool_results(&results, *form).concat()))
+        })
+    }
+
     /// An assistant turn with `opener` after its role line; the turn as it is
     /// where the opener is empty or the turn does not begin as one.
     fn opened(&self, turn: Vec<u32>, opener: &str) -> Vec<u32> {
@@ -3817,11 +3892,10 @@ impl ChatMlCodec {
         tools: &[String],
         kwargs: &serde_json::Map<String, serde_json::Value>,
     ) -> Option<Vec<(String, bool)>> {
-        let body_for = |sys: &str| -> Option<String> {
-            let msgs = [
-                ChatMessage::new(crate::wal::role::SYSTEM, sys),
-                ChatMessage::new(crate::wal::role::USER, "x"),
-            ];
+        let body_for = |sys: Option<&str>| -> Option<String> {
+            let mut msgs: Vec<ChatMessage> =
+                sys.map(|sys| ChatMessage::new(crate::wal::role::SYSTEM, sys)).into_iter().collect();
+            msgs.push(ChatMessage::new(crate::wal::role::USER, "x"));
             let toks = t.render_turns_structured_with(&msgs, tools, kwargs)?;
             let open = toks.iter().position(|&x| x == self.im_start)?;
             let end = toks[open..].iter().position(|&x| x == self.im_end)? + open;
@@ -3837,10 +3911,15 @@ impl ChatMlCodec {
             (!joined.trim().is_empty()).then_some(pieces)
         };
         let Some(sys) = system.filter(|s| !s.is_empty()) else {
-            return non_empty(vec![(body_for("")?, false)]);
+            let empty = body_for(Some(""))?;
+            // A template may set its own text off from an empty system message (a blank line)
+            // that it leaves out where there is none. Only that spacing is taken from the render
+            // without one: a default persona it would add there is not.
+            let absent = system.is_none().then(|| body_for(None)).flatten();
+            return non_empty(vec![(absent.filter(|a| a.trim() == empty.trim()).unwrap_or(empty), false)]);
         };
-        let reference = body_for(sys)?;
-        let body = body_for(CONTENT_STAND_IN)?;
+        let reference = body_for(Some(sys))?;
+        let body = body_for(Some(CONTENT_STAND_IN))?;
         let placed = split_once_exact(&body, CONTENT_STAND_IN).and_then(|(before, after)| {
             [sys, sys.trim()]
                 .into_iter()
@@ -4225,6 +4304,10 @@ impl TextCodec for ChatMlCodec {
                 Piece::Framing("\n</tool_response>"),
             ],
         ))
+    }
+
+    fn render_tool_run(&self, results: &[String]) -> Option<Vec<Vec<u32>>> {
+        Some(self.joined_tool_results(results, self.tool_run_form()?))
     }
 
     fn render_assistant_with_tool_calls(

@@ -219,11 +219,11 @@ pub fn named_call(raw: &str) -> Option<(String, String)> {
     Some((name, args.to_string()))
 }
 
-fn tag_token(id: u32) -> serde_json::Value {
+pub(crate) fn tag_token(id: u32) -> serde_json::Value {
     serde_json::json!({ "type": "token", "token": id })
 }
 
-fn tag_text(s: &str) -> serde_json::Value {
+pub(crate) fn tag_text(s: &str) -> serde_json::Value {
     serde_json::json!({ "type": "const_string", "value": s })
 }
 
@@ -263,7 +263,7 @@ fn optional_content_type(ids: HarmonyIds) -> serde_json::Value {
     serde_json::json!({ "type": "optional", "content": written })
 }
 
-fn structural(elements: Vec<serde_json::Value>) -> String {
+pub(crate) fn structural(elements: Vec<serde_json::Value>) -> String {
     serde_json::json!({ "type": "structural_tag", "format": { "type": "sequence", "elements": elements } }).to_string()
 }
 
@@ -285,7 +285,7 @@ pub fn forced_call_tag(ids: HarmonyIds, tool_jsons: &[String]) -> Option<String>
     Some(structural(vec![optional_analysis(ids), call]))
 }
 
-fn declared_functions(tool_jsons: &[String]) -> Option<Vec<(String, serde_json::Value)>> {
+pub(crate) fn declared_functions(tool_jsons: &[String]) -> Option<Vec<(String, serde_json::Value)>> {
     if tool_jsons.is_empty() {
         return None;
     }

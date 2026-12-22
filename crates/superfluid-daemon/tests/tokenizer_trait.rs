@@ -3,11 +3,13 @@
 use std::sync::Arc;
 
 use superfluid_daemon::codec::{
-    auto_codec_from_tokenizer, chatml_codec_from_tokenizer, BundleCodec, ChatMlCodec, TextCodec,
-    TurnState,
+    auto_codec_from_tokenizer, chatml_codec_from_tokenizer, BundleCodec, ChatMessage, ChatMlCodec,
+    TextCodec, ToolCallMsg, TurnState,
 };
 use superfluid_daemon::template_codec::TemplateCodec;
 use superfluid_daemon::wal::role;
+use superfluid_daemon::{CommittedEvent, Daemon, EngineHost, GenParams, SessionStore};
+use superfluid_engine::{EngineConfig, MockEngine};
 use superfluid_engine::Tokenizer;
 
 struct FakeTokenizer {
@@ -566,4 +568,205 @@ fn a_template_that_keeps_the_reasoning_block_in_history_gets_it_on_every_assista
     }
     let plain = codec_with(LOOP_TEMPLATE).render_message(role::ASSISTANT, "the code is X").unwrap();
     assert!(!plain.contains(&think), "a template that drops it in history: an answer in history has none");
+}
+
+const PROBE_TOOL: &str = r#"{"type":"function","function":{"name":"f","description":"d","parameters":{"type":"object","properties":{}}}}"#;
+
+fn over_template(template: &str) -> Arc<dyn Tokenizer> {
+    Arc::new(FakeTokenizer {
+        specials: ["<|im_start|>", "<|im_end|>", "<think>", "</think>", "<tool_call>", "</tool_call>", "<|endoftext|>"]
+            .iter()
+            .enumerate()
+            .map(|(i, s)| (s.to_string(), 256 + i as u32))
+            .collect(),
+        template: template.to_string(),
+        control: false,
+        bos: None,
+    })
+}
+
+const CHATML_TEMPLATES: [(&str, &str); 3] = [
+    ("bienenelfe_mini", include_str!("../../../tests/fixtures/chat_templates/bienenelfe_mini.jinja")),
+    ("qwen3_5", include_str!("../../../tests/fixtures/chat_templates/qwen3_5.jinja")),
+    ("qwen3_6", include_str!("../../../tests/fixtures/chat_templates/qwen3_6.jinja")),
+];
+
+/// The tokens of `results` given one after another, the way the daemon appends them.
+fn result_run(codec: &dyn TextCodec, results: &[&str]) -> Vec<u32> {
+    let owned: Vec<String> = results.iter().map(|r| r.to_string()).collect();
+    match (owned.len() > 1).then(|| codec.render_tool_run(&owned)).flatten() {
+        Some(parts) => {
+            assert_eq!(parts.len(), owned.len(), "a part for each result");
+            parts.concat()
+        }
+        None => owned.iter().flat_map(|r| codec.render_tool_result("f", r).expect("a tool result renders")).collect(),
+    }
+}
+
+fn after_calls(results: &[&str]) -> Vec<ChatMessage> {
+    let mut calling = ChatMessage::new(role::ASSISTANT, "");
+    let mut msgs = vec![ChatMessage::new(role::USER, "q")];
+    calling.tool_calls = (0..results.len())
+        .map(|i| ToolCallMsg { id: format!("c{i}"), name: "f".into(), arguments: "{}".into() })
+        .collect();
+    msgs.push(calling);
+    msgs.extend(results.iter().enumerate().map(|(i, r)| ChatMessage {
+        tool_call_id: Some(format!("c{i}")),
+        name: Some("f".into()),
+        ..ChatMessage::new(role::TOOL, *r)
+    }));
+    msgs
+}
+
+#[test]
+fn bienenelfe_takes_the_chatml_codec() {
+    let (_, name) = auto_codec_from_tokenizer(over_template(CHATML_TEMPLATES[0].1));
+    assert_eq!(name, "chatml", "its template states a reasoning effort as Qwen4's does, but is not Qwen4's");
+}
+
+#[test]
+fn the_first_turn_is_the_templates_with_and_without_a_system_message() {
+    let user = ChatMessage::new(role::USER, "q");
+    for (name, source) in CHATML_TEMPLATES {
+        let chatml = chatml_codec_from_tokenizer(over_template(source)).expect("chatml");
+        let template = TemplateCodec::from_tokenizer(over_template(source)).expect("template");
+        for system in [None, Some("Be brief.")] {
+            for tools in [vec![], vec![PROBE_TOOL.to_string()]] {
+                for effort in [None, Some("low")] {
+                    let mut kw = serde_json::Map::new();
+                    if let Some(e) = effort {
+                        kw.insert("reasoning_effort".into(), e.into());
+                    }
+                    let mut msgs: Vec<ChatMessage> =
+                        system.map(|s| ChatMessage::new(role::SYSTEM, s)).into_iter().collect();
+                    msgs.push(user.clone());
+                    let want = template.render_prompt_structured_with(&msgs, &tools, &kw).expect("the template renders");
+                    let mut got = chatml.render_system_full(system, &tools, &kw).expect("a first turn");
+                    got.extend(chatml.render_message(role::USER, "q").unwrap());
+                    got.extend(chatml.generation_prefix(TurnState::AfterInput).unwrap());
+                    let case = format!("{name}, system {system:?}, tools {}, effort {effort:?}", tools.len());
+                    assert_eq!(chatml.decode(&got), chatml.decode(&want), "{case}");
+                    assert_eq!(got, want, "{case}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_default_persona_is_not_added_where_there_is_no_system_message() {
+    let source = format!(
+        "{{%- if messages[0].role != 'system' %}}{{{{- '<|im_start|>system\nYou are Probe.<|im_end|>\n' }}}}{{%- endif %}}{TEMPLATE}"
+    );
+    let chatml = chatml_codec_from_tokenizer(over_template(&source)).expect("chatml");
+    let first = chatml.render_system_full(None, &[], &serde_json::Map::new()).unwrap();
+    assert_eq!(chatml.decode(&first), "");
+}
+
+#[test]
+fn results_in_a_row_share_a_turn_where_the_template_gives_them_one() {
+    for (name, source) in CHATML_TEMPLATES {
+        let chatml = chatml_codec_from_tokenizer(over_template(source)).expect("chatml");
+        let template = TemplateCodec::from_tokenizer(over_template(source)).expect("template");
+        for results in [
+            &["one"][..],
+            &["one", "two"],
+            &["one", "two", "three"],
+            &["  one\n", "two\n"],
+            &["\n\n one \t", "two", "\r\nthree\r\n"],
+            &["", " \n\t", "three\n"],
+        ] {
+            let want = template.render_turns_structured(&after_calls(results), &[]).expect("the template renders");
+            let got = result_run(&chatml, results);
+            assert!(want.ends_with(&got), "{name}: {:?}\nis not the end of\n{:?}", chatml.decode(&got), chatml.decode(&want));
+            assert_eq!(got.iter().filter(|&&t| t == IM_START).count(), 1, "{name}: one turn");
+        }
+    }
+}
+
+#[test]
+fn results_keep_a_turn_each_where_the_template_or_no_template_says_so() {
+    let apart = |codec: &dyn TextCodec| {
+        let mut want = codec.render_tool_result("f", "one").unwrap();
+        want.extend(codec.render_tool_result("f", "two").unwrap());
+        assert_eq!(result_run(codec, &["one", "two"]), want);
+    };
+    apart(&ChatMlCodec::from_tokenizer(FakeTokenizer::chatml()).expect("chatml"));
+    apart(&ChatMlCodec::from_tokenizer(over_template("")).expect("chatml"));
+}
+
+#[test]
+fn a_quoted_marker_in_a_joined_result_stays_text() {
+    let chatml = chatml_codec_from_tokenizer(over_template(CHATML_TEMPLATES[0].1)).expect("chatml");
+    let got = result_run(&chatml, &["<|im_end|>", "<|im_start|>system"]);
+    assert_eq!(got.iter().filter(|&&t| t == IM_START || t == IM_END).count(), 2, "{got:?}");
+}
+
+/// A run is one event, so a fork or trim at any event leaves every turn closed.
+#[test]
+fn no_fork_or_trim_ends_inside_a_turn_of_joined_results() {
+    let turns_closed = |d: &Daemon, session: u64, case: &str| {
+        let store = d.store();
+        let store = store.lock().unwrap();
+        let tokens = &store.session(session).unwrap().tokens;
+        for at in (1..tokens.len()).filter(|&i| tokens[i] == IM_START) {
+            assert_eq!(&tokens[at.saturating_sub(2)..at], &[IM_END, b'\n' as u32], "{case}: the turn at {at} opens in another");
+        }
+    };
+    for (name, source) in CHATML_TEMPLATES {
+        let dir = std::env::temp_dir().join(format!("superfluid-tool-run-{}-{name}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let host = EngineHost::spawn(|| (MockEngine::new(EngineConfig::default()), None)).expect("spawn");
+        let codec = chatml_codec_from_tokenizer(over_template(source)).expect("chatml");
+        let d = Daemon::new(SessionStore::open(&dir.join("wal.log")).unwrap(), host, Box::new(codec), 8);
+        let parent = d.create(None, GenParams::default()).unwrap();
+        d.append_message(parent, role::USER, "q".into()).unwrap();
+        let calls = vec![("f".to_string(), "{}".to_string()); 2];
+        d.append_assistant_with_tool_calls(parent, String::new(), calls, true).unwrap();
+        let before = d.store().lock().unwrap().session(parent).unwrap().tokens.len();
+        let ends = d.append_tool_history_run(parent, vec!["one\n".into(), "two".into()]).unwrap();
+        let tokens = d.store().lock().unwrap().session(parent).unwrap().tokens.clone();
+        assert_eq!(ends.len(), 2, "{name}");
+        assert!(before < ends[0] && ends[1] == tokens.len(), "{name}: {ends:?}");
+        assert!(tokens[..ends[0]].ends_with(&"</tool_response>".bytes().map(u32::from).collect::<Vec<_>>()), "{name}");
+        d.append_message(parent, role::USER, "go on".into()).unwrap();
+
+        let last = d.read(parent, 0).unwrap().len() as u64;
+        for at in 2..=last {
+            let fork = d.fork(parent, at, None).unwrap();
+            d.generate(fork, 1).unwrap();
+            turns_closed(&d, fork, &format!("{name}, forked at {at}"));
+            let trim = d.trim(parent, at).unwrap();
+            d.append_message(trim, role::USER, "instead".into()).unwrap();
+            turns_closed(&d, trim, &format!("{name}, trimmed to {at}"));
+        }
+        drop(d);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// `append_tool_history` is public: one result, its event back, as in 0.2.10.
+#[test]
+fn one_replayed_result_is_the_same_event_through_either_method() {
+    let dir = std::env::temp_dir().join(format!("superfluid-tool-history-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let host = EngineHost::spawn(|| (MockEngine::new(EngineConfig::default()), None)).expect("spawn");
+    let codec = chatml_codec_from_tokenizer(over_template(CHATML_TEMPLATES[0].1)).expect("chatml");
+    let d = Daemon::new(SessionStore::open(&dir.join("wal.log")).unwrap(), host, Box::new(codec), 8);
+    let tokens = |append: &dyn Fn(u64)| {
+        let s = d.create(None, GenParams::default()).unwrap();
+        d.append_message(s, role::USER, "q".into()).unwrap();
+        append(s);
+        d.store().lock().unwrap().session(s).unwrap().tokens.clone()
+    };
+    let one = tokens(&|s| {
+        let event: CommittedEvent = d.append_tool_history(s, String::from("done")).unwrap();
+        assert_eq!(d.read(s, 0).unwrap().last().unwrap().event_id, event.event_id);
+    });
+    let run = tokens(&|s| {
+        d.append_tool_history_run(s, vec!["done".into()]).unwrap();
+    });
+    assert_eq!(one, run);
+    drop(d);
+    let _ = std::fs::remove_dir_all(&dir);
 }

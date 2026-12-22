@@ -77,6 +77,7 @@ pub struct TemplateCodec {
     mentions_reasoning_effort: bool,
     harmony: Option<crate::harmony::HarmonyIds>,
     inkling: Option<crate::inkling::InklingIds>,
+    atem: Option<crate::atem::AtemIds>,
     effort_ladders: Vec<(EffortContext, Option<Vec<&'static str>>)>,
     thinking_switch: bool,
 }
@@ -143,6 +144,8 @@ impl TemplateCodec {
             markers.extend(ids.markers());
             terminators.extend(ids.terminators());
         }
+        let atem = crate::atem::AtemIds::discover(&specials, tok.eos_token(), &source).filter(|_| harmony.is_none());
+        terminators.extend(atem.map(|ids| ids.eot));
         if let (Some(o), Some(c)) = (
             find(crate::codec::GEMMA_TOOL_RESPONSE_OPEN),
             find(crate::codec::GEMMA_TOOL_RESPONSE_CLOSE),
@@ -191,11 +194,14 @@ impl TemplateCodec {
             mentions_reasoning_effort,
             harmony,
             inkling,
+            atem,
             effort_ladders: Vec::new(),
             thinking_switch: false,
         };
         codec.tool_wire = if codec.harmony.is_some() {
             ToolWire::Envelope(ToolEnvelope::Harmony)
+        } else if codec.atem.is_some() {
+            ToolWire::Envelope(ToolEnvelope::Atem)
         } else {
             ToolWire::learn(&codec, frame.as_ref().map(|(o, c)| (o.as_str(), c.as_str())), gemma_frame)
         };
@@ -409,6 +415,9 @@ impl TemplateCodec {
         add_generation_prompt: bool,
         kwargs: &serde_json::Map<String, serde_json::Value>,
     ) -> Result<String, minijinja::Error> {
+        if let Some(why) = self.atem.and_then(|_| crate::atem::unservable_tool(tools)) {
+            return Err(minijinja::Error::new(minijinja::ErrorKind::InvalidOperation, why));
+        }
         let tool_vals: Vec<Value> = tools
             .iter()
             .filter_map(|t| serde_json::from_str::<serde_json::Value>(t).ok())
@@ -678,6 +687,9 @@ impl TextCodec for TemplateCodec {
         if let Some(ids) = &self.inkling {
             return Box::new(crate::inkling::InklingChannelizer::new(ids.clone()));
         }
+        if let Some(ids) = self.atem {
+            return Box::new(crate::atem::AtemChannelizer::new(self.inner.tokenizer(), ids));
+        }
         Box::new(Segmenter::new(self.markers.clone()).with_names(self.channel_names.clone()))
     }
 
@@ -718,6 +730,11 @@ impl TextCodec for TemplateCodec {
             // the call grammar, written into the call channel the lane is primed on.
             return None;
         }
+        if let Some(ids) = self.atem {
+            // A forced call is written in the model's own frame, header first. A model-chosen one
+            // goes unconstrained: any number of messages may come before, between and after calls.
+            return at_least_one.then(|| crate::atem::forced_call_tag(ids, tool_jsons)).flatten();
+        }
         match &self.tool_wire {
             ToolWire::Envelope(e) => {
                 let (begin, end) = self.tool_call_delimiters()?;
@@ -732,6 +749,9 @@ impl TextCodec for TemplateCodec {
     }
 
     fn response_format_tag(&self, json_schema: &str) -> Option<String> {
+        if let Some(ids) = self.atem {
+            return crate::atem::final_json_tag(ids, json_schema);
+        }
         crate::harmony::final_json_tag(self.harmony?, json_schema)
     }
 

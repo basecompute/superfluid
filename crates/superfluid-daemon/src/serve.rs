@@ -2089,13 +2089,8 @@ fn codec_for_dialect(
             ),
             "chatml",
         ),
-        "atem" => (
-            Box::new(
-                superfluid_daemon::atem::AtemCodec::from_tokenizer(tok)
-                    .map_err(|_| "--dialect atem refused: the tokenizer lacks the ATEM markers".to_string())?,
-            ),
-            "atem",
-        ),
+        "atem" => superfluid_daemon::atem::atem_dialect(tok)
+            .map_err(|_| "--dialect atem refused: the tokenizer lacks the ATEM markers".to_string())?,
         "qwen4" => (
             Box::new(
                 superfluid_daemon::qwen4::Qwen4Codec::from_tokenizer(tok)

@@ -58,6 +58,7 @@ When an `interactive` or `completion` job is queued and every lane is busy, the 
 | `--starvation-ticks N` | 8 | starvation bound and queue aging period |
 
 - Within a tick, prefill goes to starving lanes first, then by class, then shortest remaining prompt first, so a short request does not wait behind a long prompt.
+- Beside a prefill, lanes that are decoding get a share of the tick in proportion to the prefill's time: twice that time while an `interactive` or `completion` reply is among them, a quarter of it otherwise. It is counted in decode rounds, so a lane that speculates gets as long as one that does not. `--tick-decode-budget` still caps the tokens.
 - A tick in which an `interactive` or `completion` prompt finishes prefills nothing of a lower class beside it.
 - While a newcomer could be admitted at the end of the tick, one tick's prefill is capped at about 0.5 s of work (whole 512-token chunks, or 128-token steps on a model too slow for one chunk in that time). A short chat arriving while eight agents prefill 7.5k-token prompts reaches its first token in about 0.7 s (Qwen3-4B, llama.cpp, M4 Max).
 - One tick's prefill is otherwise capped at 8 s of work.
