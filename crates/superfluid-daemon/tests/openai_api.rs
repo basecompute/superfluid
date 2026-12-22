@@ -5635,9 +5635,9 @@ fn completion_stop_truncates_text() {
     }
 }
 
-type Runs = Arc<std::sync::Mutex<Vec<(String, bool, bool)>>>;
+type Runs = Arc<std::sync::Mutex<Vec<Vec<String>>>>;
 
-/// `MockChatCodec`, writing down where each tool result was said to stand.
+/// `MockChatCodec` with one turn for tool results in a row, writing down what was given together.
 struct RunCodec(Runs);
 
 impl superfluid_daemon::TextCodec for RunCodec {
@@ -5659,19 +5659,24 @@ impl superfluid_daemon::TextCodec for RunCodec {
     fn generation_prefix(&self, state: superfluid_daemon::codec::TurnState) -> Option<Vec<u32>> {
         MockChatCodec.generation_prefix(state)
     }
-    fn render_tool_result_in(
-        &self,
-        name: &str,
-        content: &str,
-        run: superfluid_daemon::codec::ToolRun,
-    ) -> Option<Vec<u32>> {
-        self.0.lock().unwrap().push((content.to_string(), run.follows, run.followed));
+    fn render_tool_result(&self, name: &str, content: &str) -> Option<Vec<u32>> {
+        self.0.lock().unwrap().push(vec![content.to_string()]);
         MockChatCodec.render_tool_result(name, content)
+    }
+    fn render_tool_run(&self, results: &[String]) -> Option<Vec<Vec<u32>>> {
+        self.0.lock().unwrap().push(results.to_vec());
+        let mut parts: Vec<Vec<u32>> =
+            results.iter().map(|r| MockChatCodec.render_tool_result("", r)).collect::<Option<_>>()?;
+        let last = parts.len() - 1;
+        for part in &mut parts[..last] {
+            part.pop();
+        }
+        Some(parts)
     }
 }
 
 #[test]
-fn each_tool_result_is_rendered_knowing_its_neighbours() {
+fn tool_results_in_a_row_are_rendered_together() {
     let ran = |path: &str, body: serde_json::Value| {
         let runs: Runs = Arc::default();
         let (addr, _d) = spawn_stack_with_daemon(Box::new(RunCodec(Arc::clone(&runs))));
@@ -5680,8 +5685,7 @@ fn each_tool_result_is_rendered_knowing_its_neighbours() {
         let seen = runs.lock().unwrap().clone();
         seen
     };
-    let want = |rows: &[(&str, bool, bool)]| rows.iter().map(|(c, a, b)| (c.to_string(), *a, *b)).collect::<Vec<_>>();
-    let expected = want(&[("a", false, true), ("b", true, true), ("c", true, false), ("d", false, false)]);
+    let expected = vec![vec!["a", "b", "c"], vec!["d"]];
 
     let call = |id: &str| serde_json::json!({"id": id, "type": "function", "function": {"name": "f", "arguments": "{}"}});
     let result = |id: &str, text: &str| serde_json::json!({"role": "tool", "tool_call_id": id, "content": text});
@@ -5705,4 +5709,25 @@ fn each_tool_result_is_rendered_knowing_its_neighbours() {
         {"role": "user", "content": [result("4", "d")]}
     ]});
     assert_eq!(ran("/v1/messages", anthropic), expected);
+}
+
+#[test]
+fn a_breakpoint_between_joined_tool_results_pins_up_to_its_own() {
+    let (addr, _d) = spawn_stack_with_daemon(Box::new(RunCodec(Runs::default())));
+    let used = |id: &str| serde_json::json!({"type": "tool_use", "id": id, "name": "f", "input": {}});
+    let result = |id: &str| serde_json::json!({"type": "tool_result", "tool_use_id": id, "content": "x".repeat(320)});
+    let mut marked = result("1");
+    marked["cache_control"] = serde_json::json!({"type": "ephemeral"});
+    let req = serde_json::json!({"model": "mock-model", "max_tokens": 2, "messages": [
+        {"role": "user", "content": "q"},
+        {"role": "assistant", "content": [used("1"), used("2")]},
+        {"role": "user", "content": [marked]},
+        {"role": "user", "content": [result("2")]}
+    ]});
+    let (status, _, body) = http(addr, "POST", "/v1/messages", &req.to_string());
+    assert_eq!(status, 200, "{body}");
+    let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+    let (input, created, read) = cache_usage(&v["usage"]);
+    assert!(created >= 320, "the first result is pinned: {v}");
+    assert!(input + read >= 320, "the second is not: {v}");
 }

@@ -64,14 +64,6 @@ pub(crate) fn thinking_switch_changes<T: PartialEq>(
     })
 }
 
-/// Where a tool result stands among the results given one after another: whether one comes right
-/// before it and whether one comes right after. The default is a result on its own.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct ToolRun {
-    pub follows: bool,
-    pub followed: bool,
-}
-
 pub trait TextCodec: Send {
     fn encode(&self, text: &str) -> Vec<u32>;
 
@@ -216,11 +208,10 @@ pub trait TextCodec: Send {
         None
     }
 
-    /// A tool result that may be one of several in a row, which some templates put in one turn.
-    /// The spans of a whole run, one after another, are that turn; a result rendered as
-    /// `followed` leaves it open, so the next span must be the next result's.
-    fn render_tool_result_in(&self, name: &str, content: &str, _run: ToolRun) -> Option<Vec<u32>> {
-        self.render_tool_result(name, content)
+    /// The one turn a template gives several tool results in a row, as the part of it each result
+    /// adds; `None` where each result is a turn of its own.
+    fn render_tool_run(&self, _results: &[String]) -> Option<Vec<Vec<u32>>> {
+        None
     }
 
     fn render_assistant_with_tool_calls(
@@ -2081,8 +2072,8 @@ impl TextCodec for WithToolEnvelope {
     fn render_tool_result(&self, name: &str, content: &str) -> Option<Vec<u32>> {
         self.inner.render_tool_result(name, content)
     }
-    fn render_tool_result_in(&self, name: &str, content: &str, run: ToolRun) -> Option<Vec<u32>> {
-        self.inner.render_tool_result_in(name, content, run)
+    fn render_tool_run(&self, results: &[String]) -> Option<Vec<Vec<u32>>> {
+        self.inner.render_tool_run(results)
     }
     fn render_assistant_with_tool_calls(
         &self,
@@ -3589,7 +3580,14 @@ pub struct ChatMlCodec {
     assistant_openers: std::sync::OnceLock<AssistantOpeners>,
     /// Whether the template trims a message's content before placing it.
     trims_content: std::sync::OnceLock<bool>,
-    joins_tool_results: std::sync::OnceLock<bool>,
+    tool_run: std::sync::OnceLock<Option<ToolRunForm>>,
+}
+
+/// How a template that gives consecutive tool results one turn places each: as it is or trimmed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ToolRunForm {
+    AsIs,
+    Trimmed,
 }
 
 /// See `ChatMlCodec::assistant_openers`. Qwen3.5 opens only a turn no
@@ -3647,7 +3645,7 @@ impl ChatMlCodec {
             thinking_switch: false,
             assistant_openers: std::sync::OnceLock::new(),
             trims_content: std::sync::OnceLock::new(),
-            joins_tool_results: std::sync::OnceLock::new(),
+            tool_run: std::sync::OnceLock::new(),
         };
         codec.think = codec.derive_think_suffixes().unwrap_or_else(|| codec.assumed_think_suffixes());
         codec.thinking_switch = thinking_switch_changes(|msgs, tools, on| {
@@ -3802,43 +3800,51 @@ impl ChatMlCodec {
         })
     }
 
-    /// One of a run of tool results that share a user turn: the first opens it, the last closes it.
-    fn joined_tool_result(&self, content: &str, run: ToolRun) -> Vec<u32> {
-        let mut span = Vec::new();
-        let open = if run.follows {
-            "\n<tool_response>\n"
-        } else {
-            span.push(self.im_start);
-            "user\n<tool_response>\n"
-        };
-        span.extend(self.inner.encode_pieces(&[(open, false), (content, true), ("\n</tool_response>", false)]));
-        if !run.followed {
-            span.push(self.im_end);
-            span.push(self.newline);
+    /// Tool results that share a user turn: the first opens it, the last closes it.
+    fn joined_tool_results(&self, results: &[String], form: ToolRunForm) -> Vec<Vec<u32>> {
+        let mut spans: Vec<Vec<u32>> = results
+            .iter()
+            .enumerate()
+            .map(|(i, content)| {
+                let (mut span, open) = match i {
+                    0 => (vec![self.im_start], "user\n<tool_response>\n"),
+                    _ => (Vec::new(), "\n<tool_response>\n"),
+                };
+                let content = match form {
+                    ToolRunForm::AsIs => content.as_str(),
+                    ToolRunForm::Trimmed => content.trim(),
+                };
+                span.extend(self.inner.encode_pieces(&[(open, false), (content, true), ("\n</tool_response>", false)]));
+                span
+            })
+            .collect();
+        if let Some(last) = spans.last_mut() {
+            last.extend([self.im_end, self.newline]);
         }
-        span
+        spans
     }
 
-    /// Whether the template gives consecutive tool results one user turn, in the very tokens
-    /// `joined_tool_result` makes. Without a template each keeps a turn of its own.
-    fn joins_tool_results(&self) -> bool {
-        *self.joins_tool_results.get_or_init(|| {
-            let Some(t) = self.template.as_deref() else { return false };
-            let ids = ["call_1", "call_2"];
+    /// How the template joins consecutive tool results, where it does so in the very tokens
+    /// `joined_tool_results` makes. Without a template each keeps a turn of its own.
+    fn tool_run_form(&self) -> Option<ToolRunForm> {
+        *self.tool_run.get_or_init(|| {
+            let t = self.template.as_deref()?;
+            let results = ["\n one \n".to_string(), " two\n\n".to_string()];
+            let id = |i: usize| format!("call_{i}");
             let mut calling = ChatMessage::new(crate::wal::role::ASSISTANT, "");
-            calling.tool_calls = ids
-                .iter()
-                .map(|id| ToolCallMsg { id: id.to_string(), name: "probe".into(), arguments: "{}".into() })
+            calling.tool_calls = (0..results.len())
+                .map(|i| ToolCallMsg { id: id(i), name: "probe".into(), arguments: "{}".into() })
                 .collect();
             let mut msgs = vec![ChatMessage::new(crate::wal::role::USER, "x"), calling];
-            msgs.extend(ids.iter().map(|id| ChatMessage {
-                tool_call_id: Some(id.to_string()),
+            msgs.extend(results.iter().enumerate().map(|(i, r)| ChatMessage {
+                tool_call_id: Some(id(i)),
                 name: Some("probe".into()),
-                ..ChatMessage::new(crate::wal::role::TOOL, "r")
+                ..ChatMessage::new(crate::wal::role::TOOL, r.as_str())
             }));
-            let mut want = self.joined_tool_result("r", ToolRun { follows: false, followed: true });
-            want.extend(self.joined_tool_result("r", ToolRun { follows: true, followed: false }));
-            t.render_turns_structured(&msgs, &[]).is_some_and(|toks| toks.ends_with(&want))
+            let turns = t.render_turns_structured(&msgs, &[])?;
+            [ToolRunForm::AsIs, ToolRunForm::Trimmed]
+                .into_iter()
+                .find(|form| turns.ends_with(&self.joined_tool_results(&results, *form).concat()))
         })
     }
 
@@ -4291,11 +4297,8 @@ impl TextCodec for ChatMlCodec {
         ))
     }
 
-    fn render_tool_result_in(&self, name: &str, content: &str, run: ToolRun) -> Option<Vec<u32>> {
-        if run == ToolRun::default() || !self.joins_tool_results() {
-            return self.render_tool_result(name, content);
-        }
-        Some(self.joined_tool_result(content, run))
+    fn render_tool_run(&self, results: &[String]) -> Option<Vec<Vec<u32>>> {
+        Some(self.joined_tool_results(results, self.tool_run_form()?))
     }
 
     fn render_assistant_with_tool_calls(

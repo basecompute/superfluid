@@ -1863,9 +1863,7 @@ pub(crate) fn build_session(
         // The stored conversation ends after a query: a turn here follows
         // none of this request's user messages, or comes after the last one.
         let last_query = req.messages.iter().rposition(|m| m.role == "user");
-        for (i, m) in req.messages.iter().enumerate() {
-            append_chat_message(daemon, session, req, m, last_query.is_none_or(|q| i > q), tool_run(&req.messages, i))?;
-        }
+        append_chat_messages(daemon, session, req, &req.messages, |i| last_query.is_none_or(|q| i > q))?;
         return Ok((session, seed_drawn));
     }
 
@@ -1935,10 +1933,7 @@ pub(crate) fn build_session(
     // A turn after the last user query is a step of a tool loop.
     let last_query = req.messages.iter().rposition(|m| m.role == "user");
     let skipped = req.messages.len() - rest.len();
-    for (i, m) in rest.iter().enumerate() {
-        let after_query = last_query.is_some_and(|q| skipped + i > q);
-        append_chat_message(daemon, session, req, m, after_query, tool_run(rest, i))?;
-    }
+    append_chat_messages(daemon, session, req, rest, |i| last_query.is_some_and(|q| skipped + i > q))?;
     Ok((session, seed_drawn))
 }
 
@@ -1965,11 +1960,31 @@ fn is_tool_result(m: &ChatMessage) -> bool {
         })
 }
 
-fn tool_run(messages: &[ChatMessage], i: usize) -> crate::codec::ToolRun {
-    crate::codec::ToolRun {
-        follows: i > 0 && is_tool_result(&messages[i - 1]),
-        followed: messages.get(i + 1).is_some_and(is_tool_result),
+/// Appends `messages`, tool results in a row together. `after_query` says of an index whether no
+/// user query follows that message.
+fn append_chat_messages(
+    daemon: &Daemon,
+    session: u64,
+    req: &ChatRequest,
+    messages: &[ChatMessage],
+    after_query: impl Fn(usize) -> bool,
+) -> Result<(), DaemonError> {
+    let mut i = 0;
+    while i < messages.len() {
+        let results = messages[i..].iter().take_while(|m| is_tool_result(m)).count();
+        if results == 0 {
+            append_chat_message(daemon, session, req, &messages[i], after_query(i))?;
+            i += 1;
+            continue;
+        }
+        let texts = messages[i..i + results]
+            .iter()
+            .map(|m| Ok(split_content(&m.content)?.text))
+            .collect::<Result<Vec<_>, DaemonError>>()?;
+        daemon.append_tool_history(session, texts)?;
+        i += results;
     }
+    Ok(())
 }
 
 fn append_chat_message(
@@ -1978,7 +1993,6 @@ fn append_chat_message(
     req: &ChatRequest,
     m: &ChatMessage,
     after_query: bool,
-    run: crate::codec::ToolRun,
 ) -> Result<(), DaemonError> {
     let split = split_content(&m.content)?;
     if !split.images.is_empty() {
@@ -2023,9 +2037,6 @@ fn append_chat_message(
         }
         "system" => {
             daemon.append_message(session, role::SYSTEM, content)?;
-        }
-        "tool" => {
-            daemon.append_tool_history(session, content, run)?;
         }
         _ => {
             daemon.append_message(session, role::USER, content)?;

@@ -166,6 +166,7 @@ Any request can be answered with `Err {message}`. A `Rebase` edit is `{"Drop":{"
 - Event ids count up from `0` (`Created`) within a session, and a fork keeps its parent's ids for the events it shares. `Fork {at_event: n}` makes a session holding the parent's events `0` to `n - 1`; the next id of a session is the length of its `Read` from `0`, and forking there keeps everything.
 - `params` takes all five fields and fills nothing in from the model's defaults. `temperature` `0` is greedy and `top_k` `0` disables top-k.
 - `AppendSystem` opens a session with a system turn declaring `tools`, rendered the way the HTTP routes render the same tools. A tool is an OpenAI function tool (`{"type":"function","function":{"name","description","parameters"}}`), a bare function, or an Anthropic tool with `input_schema`. Templates declare tools only in the first turn, so it is refused once the session has any input, a fork's inherited history included. The model's calls arrive as `ToolUse` events; answer each with `AppendToolResult`.
+- Where a model's template puts tool results given one after another in one turn, results that a request to the HTTP routes replays in a row are one event, so a fork, trim or rebase keeps or drops them together.
 - Rebase ranges are half-open, sorted and do not overlap, and never include event `0`. Replacing from one message to the end of the session is "edit this message and drop what followed".
 
 ## Python client
