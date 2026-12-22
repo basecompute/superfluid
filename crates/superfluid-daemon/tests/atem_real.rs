@@ -256,18 +256,17 @@ fn atem_tool_call_structural_tag_compiles_and_admits_a_rendered_call() {
         "atem structural tag failed to compile: {tag}"
     );
 
-    let rendered = superfluid_daemon::atem::render_atem_for_test(
-        "search",
-        r#"{"query":"rust lifetimes","limit":5,"fuzzy":true}"#,
-    );
+    // As the model writes it: the header the prompt left open names the tool.
+    let call = |args: &str| format!(" to=search<|message|>{}", superfluid_daemon::atem::render_atem_for_test("search", args));
+    let rendered = call(r#"{"query":"rust lifetimes","limit":5,"fuzzy":true}"#);
     assert!(
         tok.structural_tag_admits(&tag, &rendered),
         "the grammar rejects what the dialect itself renders:\n{rendered}"
     );
 
-    let minimal = superfluid_daemon::atem::render_atem_for_test("search", r#"{"query":"x"}"#);
+    let minimal = call(r#"{"query":"x"}"#);
     assert!(tok.structural_tag_admits(&tag, &minimal), "required-only call:\n{minimal}");
-    let missing = superfluid_daemon::atem::render_atem_for_test("search", r#"{"limit":5}"#);
+    let missing = call(r#"{"limit":5}"#);
     assert!(
         !tok.structural_tag_admits(&tag, &missing),
         "a call missing the required `query` must be rejected:\n{missing}"

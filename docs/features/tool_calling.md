@@ -53,11 +53,11 @@ The format is learned at load by rendering one synthetic call through the model'
 | `glm` | `f<arg_key>k</arg_key><arg_value>v</arg_value>` | GLM-5.x |
 | `harmony` | a Harmony message addressed `to=functions.f` | gpt-oss |
 | `gemma` | `call:fn{k:v}` | Gemma 4 |
-| `atem` | ATEM's XML frame | ATEM models |
+| `atem` | a message addressed `to=f` holding `<atem:invoke name="f"><atem:parameter name="k">v</atem:parameter></atem:invoke>` | Muse Glimmer |
 
 `--tool-call-parser auto|json|atem|gemma|harmony|glm` overrides the learned format; it is accepted only when it agrees with the model's template.
 
-For wires that write values raw (XML, GLM), each argument is typed from the tool's JSON Schema: a `string` property stays a string even when it reads `8080`.
+For wires that write values raw (XML, GLM, ATEM), each argument is typed from the tool's JSON Schema: a `string` property stays a string even when it reads `8080`.
 
 ## Streaming
 

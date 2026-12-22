@@ -1376,7 +1376,7 @@ fn declared_value(
     }
 }
 
-fn glm_value(raw: &str, prop: Option<&serde_json::Value>, root: &serde_json::Value) -> serde_json::Value {
+pub(crate) fn glm_value(raw: &str, prop: Option<&serde_json::Value>, root: &serde_json::Value) -> serde_json::Value {
     declared_value(raw, prop, root, StringUnion::Typed)
 }
 
@@ -1635,40 +1635,37 @@ fn gemma_value_format(schema: &serde_json::Value, quote: Option<u32>) -> serde_j
     }
 }
 
-fn atem_call_body_format(name: &str, params: &serde_json::Value) -> serde_json::Value {
-    let props = params.get("properties").and_then(|p| p.as_object());
-    let required: Vec<String> = params
+/// An ATEM call between `<atem:function_calls>` and its close, as the model's template writes one.
+/// A value is written bare up to its close tag, so a string may hold any text.
+pub(crate) fn atem_call_body_format(name: &str, params: &serde_json::Value) -> serde_json::Value {
+    let args = resolve_local_ref(params, params);
+    let props = args.get("properties").and_then(|p| p.as_object());
+    let required: Vec<&str> = args
         .get("required")
         .and_then(|r| r.as_array())
-        .map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect())
+        .map(|a| a.iter().filter_map(|v| v.as_str()).collect())
         .unwrap_or_default();
-    let param = |key: &str| -> serde_json::Value {
-        let schema = props
-            .and_then(|p| p.get(key))
-            .cloned()
-            .unwrap_or_else(|| serde_json::json!({ "type": "string" }));
+    let param = |key: &str, schema: Option<&serde_json::Value>| {
         serde_json::json!({
-            "type": "sequence",
-            "elements": [
-                { "type": "const_string", "value": format!("<atem:parameter name=\"{key}\">") },
-                value_format(&schema, ATEM_STRING),
-                { "type": "const_string", "value": "</atem:parameter>\n" },
-            ]
+            "type": "tag",
+            "begin": format!("<atem:parameter name=\"{key}\">"),
+            "content": glm_value_format(schema, params),
+            "end": "</atem:parameter>\n",
         })
     };
-    let all: Vec<String> = props.map(|p| p.keys().cloned().collect()).unwrap_or_default();
-
     let mut elements = vec![serde_json::json!({
         "type": "const_string",
         "value": format!("\n<atem:invoke name=\"{name}\">\n"),
     })];
-    for key in &all {
-        let e = param(key);
-        if required.contains(key) {
-            elements.push(e);
+    for (key, schema) in props.into_iter().flatten() {
+        if required.contains(&key.as_str()) {
+            elements.push(param(key, Some(schema)));
         } else {
-            elements.push(serde_json::json!({ "type": "optional", "content": e }));
+            elements.push(serde_json::json!({ "type": "optional", "content": param(key, Some(schema)) }));
         }
+    }
+    for key in required.iter().filter(|k| !props.is_some_and(|p| p.contains_key(**k))) {
+        elements.push(param(key, None));
     }
     elements.push(serde_json::json!({ "type": "const_string", "value": "</atem:invoke>\n" }));
     serde_json::json!({ "type": "sequence", "elements": elements })
@@ -1760,7 +1757,7 @@ impl ToolEnvelope {
     pub fn parse_call(&self, raw: &str, schemas: Option<&ToolSchemas>) -> Option<(String, String)> {
         match self {
             ToolEnvelope::Json => parse_json_tool_call(raw),
-            ToolEnvelope::Atem => crate::atem::parse_atem_call(raw),
+            ToolEnvelope::Atem => crate::atem::parse_atem_call(raw, schemas),
             ToolEnvelope::Harmony => crate::harmony::parse_harmony_tool_call(raw),
             ToolEnvelope::Gemma => parse_gemma_tool_call(raw),
             ToolEnvelope::Glm => parse_glm_tool_call(raw, schemas),

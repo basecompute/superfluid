@@ -1,17 +1,120 @@
+//! ATEM, Muse Glimmer's message frame. Every message of the model's turn names its recipient,
+//! `<|eom|>` closes a message that another follows and `<|eot|>` closes the turn. The prompt ends
+//! with `<|start|>assistant`, so what the model writes opens inside a header:
+//!
+//! ```text
+//!  to=self<|message|>…<|eom|>
+//! <|start|>assistant to=commentary<|message|>…<|eom|>
+//! <|start|>assistant to=get_weather<|message|><atem:function_calls>…</atem:function_calls><|eot|>
+//! ```
+//!
+//! `self` is the model's reasoning, `user` its answer and `commentary` (from 1.5 on) what it tells
+//! the user between calls. Any other recipient is a tool.
+//!
+//! [`AtemIds`] and what reads it serve every release, under `--dialect template` (what `auto`
+//! picks: the prompt is the model's own template). [`AtemCodec`] also writes the prompt itself, as
+//! 1.0 words it; [`atem_dialect`] keeps it to models that are prompted that way.
+
 use std::sync::Arc;
 
 use superfluid_abi::Status;
 use superfluid_engine::Tokenizer;
 
-use crate::codec::{BundleCodec, Channelizer, Run, TextCodec, TurnState};
+use crate::codec::{BundleCodec, Channelizer, Run, TextCodec, ToolSchemas, TurnState};
+use crate::harmony::{declared_functions, structural, tag_text, tag_token};
 use crate::wal::{channel, role};
+
+const CALLS_OPEN: &str = "<atem:function_calls>";
+const CALLS_CLOSE: &str = "</atem:function_calls>";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AtemIds {
+    pub start: u32,
+    pub message: u32,
+    /// Closes a message; the turn goes on.
+    pub eom: u32,
+    /// Closes the turn.
+    pub eot: u32,
+    /// The tokenizer's eos, which can end the turn in place of `eot`.
+    pub eos: u32,
+}
+
+impl AtemIds {
+    /// The frame's tokens, where `source` (the chat template) frames messages with them.
+    pub fn discover(specials: &[(String, u32)], eos: u32, source: &str) -> Option<AtemIds> {
+        if !source.contains(CALLS_OPEN) || !source.contains("to=self") {
+            return None;
+        }
+        let find = |name: &str| specials.iter().find(|(s, _)| s == name).map(|(_, i)| *i);
+        Some(AtemIds {
+            start: find("<|start|>")?,
+            message: find("<|message|>")?,
+            eom: find("<|eom|>")?,
+            eot: find("<|eot|>")?,
+            eos,
+        })
+    }
+
+    /// The reasoning message a constrained turn may open with, up to the next message's recipient.
+    fn optional_thinking(&self) -> serde_json::Value {
+        let markers = [self.start, self.message, self.eom, self.eot, self.eos];
+        serde_json::json!({ "type": "optional", "content": { "type": "sequence", "elements": [
+            tag_text(" to=self"),
+            { "type": "tag", "begin": tag_token(self.message),
+              "content": { "type": "any_tokens", "exclude_tokens": markers },
+              "end": tag_token(self.eom) },
+            tag_token(self.start),
+            tag_text("assistant"),
+        ]}})
+    }
+}
+
+/// One call to one of the declared tools, after the model's reasoning if it writes any.
+pub fn forced_call_tag(ids: AtemIds, tool_jsons: &[String]) -> Option<String> {
+    let mut calls: Vec<serde_json::Value> = declared_functions(tool_jsons)?
+        .into_iter()
+        .map(|(name, params)| {
+            serde_json::json!({ "type": "sequence", "elements": [
+                tag_text(&format!(" to={name}")),
+                tag_token(ids.message),
+                tag_text(CALLS_OPEN),
+                crate::codec::atem_call_body_format(&name, &params),
+                tag_text(CALLS_CLOSE),
+            ]})
+        })
+        .collect();
+    let call = if calls.len() == 1 { calls.remove(0) } else { serde_json::json!({ "type": "or", "elements": calls }) };
+    Some(structural(vec![ids.optional_thinking(), call]))
+}
+
+/// An answer to the user held to `json_schema`, after the model's reasoning if it writes any.
+pub fn final_json_tag(ids: AtemIds, json_schema: &str) -> Option<String> {
+    let schema: serde_json::Value = serde_json::from_str(json_schema).ok()?;
+    Some(structural(vec![
+        ids.optional_thinking(),
+        tag_text(" to=user"),
+        tag_token(ids.message),
+        serde_json::json!({ "type": "json_schema", "json_schema": schema }),
+    ]))
+}
+
+/// `--dialect atem`: [`AtemCodec`] for a model prompted as Muse Glimmer 1.0 is. A later one, whose
+/// template also declares the `commentary` recipient, words its system turn differently, so its
+/// own template writes the prompt.
+pub fn atem_dialect(
+    tok: Arc<dyn Tokenizer>,
+) -> Result<(Box<dyn TextCodec + Send + Sync>, &'static str), Status> {
+    let atem = AtemCodec::from_tokenizer(Arc::clone(&tok))?;
+    if tok.chat_template_jinja().contains("\"commentary\"") {
+        let codec = crate::template_codec::TemplateCodec::from_tokenizer(tok)?;
+        return Ok((Box::new(codec), "template"));
+    }
+    Ok((Box::new(atem), "atem"))
+}
 
 pub struct AtemCodec {
     inner: BundleCodec,
-    tok_start: u32,
-    tok_message: u32,
-    tok_eom: u32,
-    tok_eot: u32,
+    ids: AtemIds,
     bos: Option<u32>,
 }
 
@@ -37,10 +140,13 @@ impl AtemCodec {
             }
         };
         Ok(AtemCodec {
-            tok_start: one("<|start|>")?,
-            tok_message: one("<|message|>")?,
-            tok_eom: one("<|eom|>")?,
-            tok_eot: one("<|eot|>")?,
+            ids: AtemIds {
+                start: one("<|start|>")?,
+                message: one("<|message|>")?,
+                eom: one("<|eom|>")?,
+                eot: one("<|eot|>")?,
+                eos: inner.tokenizer().eos_token(),
+            },
             bos,
             inner,
         })
@@ -71,11 +177,11 @@ impl AtemCodec {
     }
 
     fn turn(&self, header: &[(&str, bool)], body: &[(&str, bool)]) -> Vec<u32> {
-        let mut span = vec![self.tok_start];
+        let mut span = vec![self.ids.start];
         span.extend(self.enc_pieces(header));
-        span.push(self.tok_message);
+        span.push(self.ids.message);
         span.extend(self.enc_pieces(body));
-        span.push(self.tok_eot);
+        span.push(self.ids.eot);
         span
     }
 
@@ -264,9 +370,9 @@ impl TextCodec for AtemCodec {
             role::ASSISTANT => "assistant to=user",
             _ => return None,
         };
-        let mut span = vec![self.tok_start];
+        let mut span = vec![self.ids.start];
         span.extend(self.enc(header));
-        span.push(self.tok_message);
+        span.push(self.ids.message);
         if !pre_text.is_empty() {
             span.extend(self.enc_content(pre_text));
         }
@@ -274,14 +380,14 @@ impl TextCodec for AtemCodec {
         if !post_text.is_empty() {
             span.extend(self.enc_content(post_text));
         }
-        span.push(self.tok_eot);
+        span.push(self.ids.eot);
         Some(span)
     }
 
     fn generation_prefix(&self, state: TurnState) -> Option<Vec<u32>> {
         match state {
             TurnState::AfterInput | TurnState::AfterFinishedTurn => {
-                let mut s = vec![self.tok_start];
+                let mut s = vec![self.ids.start];
                 s.extend(self.enc("assistant"));
                 Some(s)
             }
@@ -317,30 +423,23 @@ impl TextCodec for AtemCodec {
     ) -> Option<Vec<u32>> {
         let mut span = Vec::new();
         for (i, (name, args)) in calls.iter().enumerate() {
-            span.push(self.tok_start);
+            span.push(self.ids.start);
             span.extend(self.enc_pieces(&[("assistant to=", false), (name, true)]));
-            span.push(self.tok_message);
+            span.push(self.ids.message);
             let body = render_atem_pieces(name, args);
             let body: Vec<(&str, bool)> = body.iter().map(|(s, c)| (s.as_str(), *c)).collect();
             span.extend(self.enc_pieces(&body));
             span.push(if i + 1 == calls.len() {
-                self.tok_eot
+                self.ids.eot
             } else {
-                self.tok_eom
+                self.ids.eom
             });
         }
         Some(span)
     }
 
     fn channelizer(&self) -> Box<dyn Channelizer> {
-        Box::new(AtemChannelizer {
-            tok: self.inner.tokenizer(),
-            tok_start: self.tok_start,
-            tok_message: self.tok_message,
-            tok_eom: self.tok_eom,
-            tok_eot: self.tok_eot,
-            state: ChState::Header(String::new()),
-        })
+        Box::new(AtemChannelizer::new(self.inner.tokenizer(), self.ids))
     }
 
     fn tool_envelope(&self) -> crate::codec::ToolEnvelope {
@@ -348,7 +447,22 @@ impl TextCodec for AtemCodec {
     }
 
     fn tool_call_delimiters(&self) -> Option<(String, String)> {
-        Some(("<atem:function_calls>".to_string(), "</atem:function_calls>".to_string()))
+        Some((CALLS_OPEN.to_string(), CALLS_CLOSE.to_string()))
+    }
+
+    fn structural_tag(&self, tool_jsons: &[String], at_least_one: bool) -> Option<String> {
+        if at_least_one {
+            return forced_call_tag(self.ids, tool_jsons);
+        }
+        self.tool_envelope().structural_tag(tool_jsons, CALLS_OPEN, CALLS_CLOSE, false)
+    }
+
+    fn response_format_tag(&self, json_schema: &str) -> Option<String> {
+        final_json_tag(self.ids, json_schema)
+    }
+
+    fn turn_terminators(&self) -> Vec<u32> {
+        vec![self.ids.eot]
     }
 
     fn behavior_fingerprint(&self) -> Option<superfluid_fingerprint::BehaviorFingerprint> {
@@ -357,8 +471,8 @@ impl TextCodec for AtemCodec {
             codec_version: 2,
             tokenizer_hash: self.inner.fingerprint("atem", &[]).tokenizer_hash,
             marker_digest: superfluid_fingerprint::BehaviorFingerprint::marker_digest_of(&[
-                (self.tok_start, self.tok_message, 0),
-                (self.tok_eom, self.tok_eot, 0),
+                (self.ids.start, self.ids.message, 0),
+                (self.ids.eom, self.ids.eot, 0),
             ]),
             sampling_impl_version: 1,
             block_projection_version: crate::codec::MODEL_VISIBILITY_VERSION,
@@ -368,61 +482,74 @@ impl TextCodec for AtemCodec {
     }
 }
 
-pub(crate) fn parse_atem_call(raw: &str) -> Option<(String, String)> {
-    let inv = raw.find("<atem:invoke name=\"")?;
-    let name_start = inv + "<atem:invoke name=\"".len();
-    let name_end = raw[name_start..].find('"')? + name_start;
-    let name = raw[name_start..name_end].to_string();
+/// The one call of a message, its values read as the tool declares them: a value is written bare,
+/// so only the schema tells the string `90210` from the number.
+pub(crate) fn parse_atem_call(raw: &str, schemas: Option<&ToolSchemas>) -> Option<(String, String)> {
+    const INVOKE: &str = "<atem:invoke name=\"";
+    const PARAMETER: &str = "<atem:parameter name=\"";
+    const PARAMETER_CLOSE: &str = "</atem:parameter>";
+    let (_, body) = raw.split_once(INVOKE)?;
+    let (name, mut rest) = body.split_once("\">")?;
+    let root = schemas.and_then(|s| s.params(name)).unwrap_or(&serde_json::Value::Null);
     let mut args = serde_json::Map::new();
-    let mut rest = &raw[name_end..];
-    while let Some(p) = rest.find("<atem:parameter name=\"") {
-        let k_start = p + "<atem:parameter name=\"".len();
-        let k_len = rest[k_start..].find('"')?;
-        let key = rest[k_start..k_start + k_len].to_string();
-        let v_start = rest[k_start + k_len..].find('>')?;
-        let v_start = k_start + k_len + v_start + 1;
-        let v_len = rest[v_start..].find("</atem:parameter>")?;
-        let val_raw = &rest[v_start..v_start + v_len];
-        let value = serde_json::from_str::<serde_json::Value>(val_raw)
-            .unwrap_or_else(|_| serde_json::Value::String(val_raw.to_string()));
-        args.insert(key, value);
-        rest = &rest[v_start + v_len..];
+    while let Some(param) = rest.trim_start().strip_prefix(PARAMETER) {
+        let (key, value) = param.split_once("\">")?;
+        let (value, after) = value.split_once(PARAMETER_CLOSE)?;
+        let prop = schemas.and_then(|s| s.property(name, key));
+        args.insert(key.to_string(), crate::codec::glm_value(value, prop, root));
+        rest = after;
     }
-    Some((name, serde_json::Value::Object(args).to_string()))
+    // Left over: the frame's close, or nothing where the output was cut there. A second call, or
+    // text after a value that held the close tag, is not this call's.
+    let rest = rest.trim_start();
+    let rest = rest.strip_prefix("</atem:invoke>").unwrap_or(rest).trim_start();
+    let rest = rest.strip_prefix(CALLS_CLOSE).unwrap_or(rest);
+    rest.trim().is_empty().then(|| (name.to_string(), serde_json::Value::Object(args).to_string()))
 }
 
-enum ChState {
-    Header(String),
+enum State {
+    /// The output's start. The prompt left a header open, but a raw completion's did not: the
+    /// tokens are held until they read as a recipient or as plain text.
+    Open { header: Vec<u8>, held: Vec<u32> },
+    /// After `<|start|>`, up to `<|message|>`: the role and the recipient.
+    Header(Vec<u8>),
     Body(u32),
+    /// After a closed message, before the next `<|start|>`.
+    Between,
+    /// Another role's message: the model's turn is over, and nothing after is its output.
+    Over,
 }
 
-struct AtemChannelizer {
+pub struct AtemChannelizer {
     tok: Arc<dyn Tokenizer>,
-    tok_start: u32,
-    tok_message: u32,
-    tok_eom: u32,
-    tok_eot: u32,
-    state: ChState,
+    ids: AtemIds,
+    state: State,
 }
 
 impl AtemChannelizer {
-    fn classify(header: &str) -> u32 {
-        if header.contains("=self") {
-            return channel::REASONING;
+    pub fn new(tok: Arc<dyn Tokenizer>, ids: AtemIds) -> AtemChannelizer {
+        AtemChannelizer { tok, ids, state: State::Open { header: Vec::new(), held: Vec::new() } }
+    }
+
+    fn body_for(header: &[u8]) -> State {
+        let header = String::from_utf8_lossy(header);
+        let mut words = header.split_whitespace().peekable();
+        if words.peek().is_some_and(|w| *w != "assistant" && !w.starts_with("to=")) {
+            return State::Over;
         }
-        match header.find("to=") {
-            Some(p) => {
-                let recipient = header[p + 3..]
-                    .split_whitespace()
-                    .next()
-                    .unwrap_or("user");
-                if recipient == "user" {
-                    channel::TEXT
-                } else {
-                    channel::TOOL_CALL
-                }
-            }
-            None => channel::TEXT,
+        State::Body(match words.find_map(|w| w.strip_prefix("to=")) {
+            Some("self") => channel::REASONING,
+            Some("user" | "commentary") | None => channel::TEXT,
+            Some(_) => channel::TOOL_CALL,
+        })
+    }
+
+    /// Whether `header` is a recipient, which is one word, or may still become one.
+    fn may_name_a_recipient(header: &[u8]) -> bool {
+        let header = header.trim_ascii_start();
+        match header.strip_prefix(b"to=") {
+            Some(recipient) => !recipient.iter().any(u8::is_ascii_whitespace),
+            None => b"to=".starts_with(header),
         }
     }
 }
@@ -433,63 +560,76 @@ impl Channelizer for AtemChannelizer {
         let mut span: Vec<u32> = Vec::new();
         let mut text: Vec<u32> = Vec::new();
         for &t in tokens {
+            if matches!(self.state, State::Over) {
+                span.push(t);
+                continue;
+            }
+            if t == self.ids.start {
+                if let (State::Open { held, .. }, true) = (&mut self.state, text.is_empty()) {
+                    text = std::mem::take(held);
+                }
+                if !span.is_empty() || !text.is_empty() {
+                    let channel = self.current_channel();
+                    out.push(Run { span: std::mem::take(&mut span), text: std::mem::take(&mut text), channel, closes: false });
+                }
+                span.push(t);
+                self.state = State::Header(Vec::new());
+                continue;
+            }
+            span.push(t);
+            let ends = t == self.ids.eom || t == self.ids.eot || t == self.ids.eos;
             match &mut self.state {
-                ChState::Header(hdr) => {
-                    span.push(t);
-                    if t == self.tok_message {
-                        self.state = ChState::Body(Self::classify(hdr));
-                    } else if t != self.tok_start {
-                        hdr.push_str(&String::from_utf8_lossy(&self.tok.token_bytes(t)));
+                State::Open { header, .. } | State::Header(header) if t == self.ids.message => {
+                    self.state = Self::body_for(header);
+                }
+                State::Open { held, .. } if ends => {
+                    text = std::mem::take(held);
+                    out.push(Run {
+                        span: std::mem::take(&mut span),
+                        text: std::mem::take(&mut text),
+                        channel: channel::TEXT,
+                        closes: true,
+                    });
+                    self.state = State::Between;
+                }
+                State::Open { header, held } => {
+                    header.extend(self.tok.token_bytes(t));
+                    held.push(t);
+                    if !Self::may_name_a_recipient(header) {
+                        text = std::mem::take(held);
+                        self.state = State::Body(channel::TEXT);
                     }
                 }
-                ChState::Body(ch) => {
-                    let ch = *ch;
-                    if t == self.tok_eom || t == self.tok_eot {
-                        span.push(t);
-                        out.push(Run {
-                            span: std::mem::take(&mut span),
-                            text: std::mem::take(&mut text),
-                            channel: ch,
-                            closes: true,
-                        });
-                        self.state = ChState::Header(String::new());
-                    } else if t == self.tok_start {
-                        out.push(Run {
-                            span: std::mem::take(&mut span),
-                            text: std::mem::take(&mut text),
-                            channel: ch,
-                            closes: false,
-                        });
-                        span.push(t);
-                        self.state = ChState::Header(String::new());
-                    } else {
-                        span.push(t);
-                        text.push(t);
-                    }
+                State::Header(_) if ends => self.state = State::Between,
+                State::Header(header) => header.extend(self.tok.token_bytes(t)),
+                State::Body(ch) if ends => {
+                    out.push(Run {
+                        span: std::mem::take(&mut span),
+                        text: std::mem::take(&mut text),
+                        channel: *ch,
+                        closes: true,
+                    });
+                    self.state = State::Between;
                 }
+                State::Body(_) if t != self.ids.message => text.push(t),
+                State::Body(_) | State::Between | State::Over => {}
             }
         }
         if !span.is_empty() {
-            let (channel, closes) = match &self.state {
-                ChState::Header(_) => (self.current_channel(), false),
-                ChState::Body(ch) => (*ch, false),
-            };
-            out.push(Run {
-                span,
-                text,
-                channel,
-                closes,
-            });
+            out.push(Run { span, text, channel: self.current_channel(), closes: false });
         }
         out
     }
 
     fn current_channel(&self) -> u32 {
-        match &self.state {
-            ChState::Header(_) => channel::TEXT,
-            ChState::Body(ch) => *ch,
+        match self.state {
+            State::Body(ch) => ch,
+            _ => channel::TEXT,
         }
     }
+
+    // `prime` stays the default no-op: a forced call opens with its header too, and the header
+    // says what the message is.
 }
 
 #[cfg(test)]
@@ -504,7 +644,7 @@ mod tests {
                    <atem:parameter name=\"detailed\">true</atem:parameter>\n\
                    <atem:parameter name=\"opts\">{\"units\":\"C\"}</atem:parameter>\n\
                    </atem:invoke>\n</atem:function_calls>";
-        let (name, args) = parse_atem_call(raw).expect("parses");
+        let (name, args) = parse_atem_call(raw, None).expect("parses");
         assert_eq!(name, "weather.get");
         let v: serde_json::Value = serde_json::from_str(&args).unwrap();
         assert_eq!(v["city"], "Paris");
@@ -518,9 +658,46 @@ mod tests {
         let truncated = "<atem:invoke name=\"get\">\n\
                          <atem:parameter name=\"city\">Paris</atem:parameter>\n\
                          <atem:parameter name=\"days\">3";
-        assert!(parse_atem_call(truncated).is_none());
+        assert!(parse_atem_call(truncated, None).is_none());
         let bad_name = "<atem:invoke name=\"get\"><atem:parameter name=\"city>Paris";
-        assert!(parse_atem_call(bad_name).is_none());
+        assert!(parse_atem_call(bad_name, None).is_none());
+    }
+
+    #[test]
+    fn a_value_is_read_as_the_tool_declares_it() {
+        let tool = serde_json::json!({"name": "f", "parameters": {"type": "object", "properties": {
+            "zip": {"type": "string"}, "text": {"type": "string"}, "n": {"type": "integer"},
+            "either": {"type": ["string", "null"]}, "tags": {"$ref": "#/$defs/tags"},
+        }, "$defs": {"tags": {"type": "array", "items": {"type": "string"}}}}});
+        let schemas = ToolSchemas::from_values([&tool]);
+        let raw = render_atem("f", "{\"zip\":\"90210\",\"text\":\"{\\\"a\\\": 1}\\n<b>\",\"n\":3,\"either\":null,\"tags\":[\"x\"]}");
+        let (_, args) = parse_atem_call(&raw, Some(&schemas)).expect("parses");
+        let v: serde_json::Value = serde_json::from_str(&args).unwrap();
+        let want = serde_json::json!({"zip": "90210", "text": "{\"a\": 1}\n<b>", "n": 3, "either": null, "tags": ["x"]});
+        assert_eq!(v, want);
+    }
+
+    #[test]
+    fn a_message_with_more_than_one_call_is_refused_not_merged() {
+        let two = "<atem:function_calls>\n<atem:invoke name=\"f\">\n<atem:parameter name=\"a\">1</atem:parameter>\n\
+                   </atem:invoke>\n<atem:invoke name=\"g\">\n<atem:parameter name=\"a\">2</atem:parameter>\n\
+                   </atem:invoke>\n</atem:function_calls>";
+        assert!(parse_atem_call(two, None).is_none());
+        let holds_the_close_tag = "<atem:invoke name=\"f\">\n<atem:parameter name=\"a\">x</atem:parameter> y</atem:parameter>\n</atem:invoke>";
+        assert!(parse_atem_call(holds_the_close_tag, None).is_none(), "a cut value is not passed on as the whole");
+    }
+
+    #[test]
+    fn needs_a_template_that_frames_messages_this_way() {
+        let specials: Vec<(String, u32)> = [("<|start|>", 1), ("<|message|>", 2), ("<|eom|>", 3), ("<|eot|>", 4)]
+            .iter()
+            .map(|(s, i)| (s.to_string(), *i))
+            .collect();
+        let source = "to=self <atem:function_calls>";
+        let ids = AtemIds { start: 1, message: 2, eom: 3, eot: 4, eos: 9 };
+        assert_eq!(AtemIds::discover(&specials, 9, source), Some(ids));
+        assert_eq!(AtemIds::discover(&specials, 9, "<|start|>user<|message|>"), None);
+        assert_eq!(AtemIds::discover(&specials[..3], 9, source), None, "every marker the format needs");
     }
 
     #[test]
@@ -543,9 +720,9 @@ mod tests {
 
     #[test]
     fn atem_call_parsing_refuses_garbage() {
-        assert!(parse_atem_call("not a call").is_none());
+        assert!(parse_atem_call("not a call", None).is_none());
         let (name, args) =
-            parse_atem_call("<atem:invoke name=\"ping\"></atem:invoke>").expect("zero-arg");
+            parse_atem_call("<atem:invoke name=\"ping\"></atem:invoke>", None).expect("zero-arg");
         assert_eq!(name, "ping");
         assert_eq!(args, "{}");
     }
@@ -580,7 +757,7 @@ mod tests {
             "weather.get",
             "{\"city\":\"Paris\",\"days\":3,\"detailed\":true}",
         );
-        let (name, args) = parse_atem_call(&rendered).expect("parses");
+        let (name, args) = parse_atem_call(&rendered, None).expect("parses");
         assert_eq!(name, "weather.get");
         let v: serde_json::Value = serde_json::from_str(&args).unwrap();
         assert_eq!(v["city"], "Paris");
