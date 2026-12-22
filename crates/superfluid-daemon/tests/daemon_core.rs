@@ -2486,18 +2486,11 @@ fn starving_agent_lane_is_served_within_the_bound() {
     d.append(chat, None, (50..66).collect()).unwrap();
     d.set_qos(chat, qos::INTERACTIVE_CHAT, false).unwrap();
     let dd = Arc::clone(&d);
-    let a = std::thread::spawn(move || dd.generate(agent, 6000));
-    // The bound is on decode: the agent is past its prompt before the chat comes, since
-    // beside a reply a background prompt waits. 6000 tokens outlast the chat's arrival.
-    let t0 = std::time::Instant::now();
-    while stats.decode_tokens.load(Ordering::Relaxed) < 1 {
-        assert!(t0.elapsed() < std::time::Duration::from_secs(20), "the agent never decoded");
-        std::thread::sleep(std::time::Duration::from_millis(1));
-    }
+    let a = std::thread::spawn(move || dd.generate(agent, 320));
     let dd = Arc::clone(&d);
     let c = std::thread::spawn(move || dd.generate(chat, 3200));
     let a_out = a.join().unwrap().unwrap();
-    assert_eq!(a_out.tokens_generated, 6000, "the agent completed");
+    assert_eq!(a_out.tokens_generated, 320, "the agent completed under contention");
     assert!(
         stats.starvation_grants.load(std::sync::atomic::Ordering::Relaxed) >= 1,
         "the bound fired at least once"

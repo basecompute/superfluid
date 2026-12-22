@@ -133,13 +133,6 @@ const OPEN_PREFILL_TICK_LONE_UNTAUGHT: u32 = 2048;
 /// prefill steps short.
 const LATENCY_HOLD: std::time::Duration = std::time::Duration::from_secs(300);
 
-/// While a chat or an inline completion writes its reply, background prompts
-/// wait, and get one tick's prefill each time this long has passed without
-/// any: batch work goes on beside a reply that never ends, at about a tenth
-/// of its speed. Prefilled in every tick instead, they halved it
-/// (Qwen3.6-35B-A3B on an M5 Pro: 120 -> 56 tok/s).
-const BACKGROUND_PREFILL_EVERY: std::time::Duration = std::time::Duration::from_secs(5);
-
 /// A queued request waits for a lane prefilling the same prefix (at least this long) when
 /// that lane retires soon, and starts from its cached prefix.
 const SHARED_PREFIX_MIN_TOKENS: u64 = 1024;
@@ -985,32 +978,6 @@ impl PrefillBudget {
     }
 }
 
-/// Paces background prompts beside a reply (see BACKGROUND_PREFILL_EVERY).
-#[derive(Default)]
-struct BackgroundPacer {
-    /// Since when background prompts have waited without any prefill.
-    waiting_since: Option<std::time::Instant>,
-}
-
-impl BackgroundPacer {
-    /// Whether background prompts sit this tick out: `waiting`, one has
-    /// tokens left to prefill; `beside_reply`, a chat or an inline completion
-    /// is being written, and no request above background is queued.
-    fn holds(&mut self, now: std::time::Instant, waiting: bool, beside_reply: bool) -> bool {
-        if !waiting {
-            self.waiting_since = None;
-            return false;
-        }
-        let since = *self.waiting_since.get_or_insert(now);
-        beside_reply && now.saturating_duration_since(since) < BACKGROUND_PREFILL_EVERY
-    }
-
-    /// A tick planned some background prefill: the wait starts again.
-    fn prefilled(&mut self, now: std::time::Instant) {
-        self.waiting_since = Some(now);
-    }
-}
-
 /// `plan` with only its first `keep` admissions, and none of the work of the
 /// lanes it drops.
 fn with_first_admits(plan: &linkw::TickPlanMsg, keep: usize) -> linkw::TickPlanMsg {
@@ -1297,33 +1264,6 @@ mod prefill_order_tests {
         let mut b = PrefillBudget::new(4096);
         b.take(500, false);
         assert_eq!(b.offer_to(4000, 3), 3596, "a chat still prefilling holds nothing back");
-    }
-
-    #[test]
-    fn background_prompts_wait_beside_a_reply_and_get_a_tick_now_and_then() {
-        use super::{BackgroundPacer, BACKGROUND_PREFILL_EVERY as EVERY};
-        let t0 = std::time::Instant::now();
-        let ms = std::time::Duration::from_millis;
-        let mut p = BackgroundPacer::default();
-        assert!(!p.holds(t0, true, false), "no reply is being written");
-        p.prefilled(t0);
-        assert!(p.holds(t0 + ms(100), true, true), "a reply is: they wait");
-        assert!(p.holds(t0 + EVERY - ms(1), true, true));
-        assert!(!p.holds(t0 + EVERY, true, true), "long enough: one tick");
-        assert!(!p.holds(t0 + EVERY + ms(100), true, true), "still due if that tick had no room for it");
-        p.prefilled(t0 + EVERY + ms(100));
-        assert!(p.holds(t0 + EVERY + ms(200), true, true), "then they wait again");
-        // A stream of short replies: the gaps between them, filled by the next chat's prompt, do not restart the wait.
-        assert!(!p.holds(t0 + EVERY + ms(300), true, false));
-        assert!(!p.holds(t0 + EVERY * 2 + ms(100), true, true));
-        // Nothing left to prefill: the next background prompt starts a wait of its own.
-        assert!(!p.holds(t0 + EVERY * 3, false, true));
-        assert!(p.holds(t0 + EVERY * 9, true, true));
-
-        let mut b = PrefillBudget::new(4096);
-        b.hold_below(crate::qos::FOREGROUND_AGENT);
-        assert_eq!(b.offer_to(4000, crate::qos::BACKGROUND_AGENT), 0);
-        assert_eq!(b.offer_to(4000, crate::qos::FOREGROUND_AGENT), 4000, "an agent prefills beside a reply as before");
     }
 
     #[test]
@@ -1890,7 +1830,6 @@ pub struct Scheduler {
     decode_round_secs: Option<f64>,
     prefill_secs_per_token: Option<f64>,
     just_retired: bool,
-    background_pacer: BackgroundPacer,
     prefill_secs_per_token_bulk: Option<f64>,
     prefill_secs_per_token_last: Option<f64>,
     prefill_rate_samples: u32,
@@ -2066,7 +2005,6 @@ impl Scheduler {
                     decode_round_secs: None,
                     prefill_secs_per_token: None,
                     just_retired: false,
-                    background_pacer: BackgroundPacer::default(),
                     prefill_secs_per_token_bulk: None,
                     prefill_secs_per_token_last: None,
                     prefill_rate_samples: 0,
@@ -4300,23 +4238,6 @@ impl Scheduler {
         } else {
             PrefillBudget::new(tick_prefill_budget as u64)
         };
-        // A request above background still in its queue here found no lane, or
-        // waits for a prompt a lane is prefilling: background lanes go on, or
-        // it would wait out the reply behind them.
-        let beside_reply = self
-            .lanes
-            .iter()
-            .any(|l| matches!(l.phase, LanePhase::Decoding) && !l.preempted && l.job.class <= crate::qos::INLINE_COMPLETION)
-            && self.queues[..crate::qos::BACKGROUND_AGENT as usize].iter().all(|q| q.jobs.is_empty());
-        let background_waits = self.lanes.iter().any(|l| {
-            l.job.class >= crate::qos::BACKGROUND_AGENT
-                && !matches!(l.phase, LanePhase::Finishing)
-                && l.prefilled < Self::prefill_end_of(&self.speculation, l)
-        });
-        let planned_at = std::time::Instant::now();
-        if self.background_pacer.holds(planned_at, background_waits, beside_reply) {
-            budget.hold_below(crate::qos::FOREGROUND_AGENT);
-        }
         let media_one_run = media_one_run_a_chunk(
             self.host.capabilities().read().expect("capability record").get("serving", "media_runs_per_chunk"),
             self.lanes.iter().any(|l| matches!(l.phase, LanePhase::Decoding) && !l.preempted),
@@ -4417,13 +4338,6 @@ impl Scheduler {
                     decode_candidates.push(li);
                 }
             }
-        }
-        if self
-            .lanes
-            .iter()
-            .any(|l| l.job.class >= crate::qos::BACKGROUND_AGENT && plan.prefills.iter().any(|p| p.lane_tag == l.tag))
-        {
-            self.background_pacer.prefilled(planned_at);
         }
         // A media chunk may run past its offer to take an image whole, and the engine
         // sheds what passes the plan's budget: it would cut that image.
