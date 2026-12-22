@@ -1225,10 +1225,10 @@ impl LlamaRuntime {
             let beside = [hi + 1, lo - 1].into_iter().find_map(|b| idle(b).map(|cells| (b, cells)));
             let cell = self.desc.kv_bytes_per_token;
             if let Some((b, _)) = beside.filter(|(_, cells)| cells * cell <= MOVE_BYTES_MAX) {
-                self.free_ids.push(id);
-                self.relocate(b, id);
-                self.free_ids.retain(|f| *f != b);
-                id = b;
+                // Where the move fails, its holder keeps `b` and `id` is still free to take.
+                if self.relocate(b, id) {
+                    id = b;
+                }
             }
         }
         self.recent.push(id);
@@ -1307,15 +1307,16 @@ impl LlamaRuntime {
         Ok(swapped)
     }
 
-    fn relocate(&mut self, from: i32, to: i32) {
-        let Some((handle, len)) = self.seqs.iter().find(|(_, st)| st.id == from).map(|(h, st)| (*h, st.len)) else { return };
+    /// The sequence in `from` moved to `to`, a buffer the caller took from the free ones, and
+    /// `from` left clear and the caller's. `false`: nothing moved, and `to` is still the caller's.
+    fn relocate(&mut self, from: i32, to: i32) -> bool {
+        let Some((handle, len)) = self.seqs.iter().find(|(_, st)| st.id == from).map(|(h, st)| (*h, st.len)) else { return false };
         if len > 0 && !self.transfer(from, to) {
-            return;
+            return false;
         }
         self.clear(from);
         self.seqs.get_mut(&handle).expect("found above").id = to;
-        self.free_ids.retain(|id| *id != to);
-        self.free_ids.push(from);
+        true
     }
 
     fn make_adjacent(&mut self, ids: &mut [i32]) -> Result<(), PrimError> {
@@ -1956,29 +1957,71 @@ mod lane_buffer_tests {
         assert_eq!(buffers(MAX_SEQUENCES as u64 - 1, 0), MAX_SEQUENCES as u64);
     }
 
+    const TOKENS: [u32; 8] = [1, 2, 3, 4, 5, 6, 7, 8];
+
+    /// The test model with a buffer per lane and one more; `None`, said why, where there is none.
+    fn open(lanes: u32) -> Option<LlamaRuntime> {
+        let Some(path) = std::env::var_os("SUPERFLUID_TEST_GGUF").map(std::path::PathBuf::from).filter(|p| p.is_file()) else {
+            eprintln!("SKIP: set SUPERFLUID_TEST_GGUF (and SUPERFLUID_LLAMA_LIB) to a GGUF");
+            return None;
+        };
+        if let Err(why) = super::sys::load() {
+            eprintln!("SKIP: {why}");
+            return None;
+        }
+        let cfg = LlamaConfig { model_path: path, max_seq_len: 256, max_batch: lanes, streams: Some(true), ..Default::default() };
+        let rt = LlamaRuntime::open(cfg).expect("open gguf");
+        if !rt.streams {
+            eprintln!("SKIP: this model keeps one shared pool (a buffer per lane is for plain attention)");
+            return None;
+        }
+        Some(rt)
+    }
+
+    /// An idle sequence beside the decoding lane makes room for a new one. Where its move
+    /// fails it keeps its buffer and its state, and the new one takes the free buffer.
+    #[test]
+    fn a_new_sequence_never_takes_a_buffer_its_holder_did_not_leave() {
+        // Three buffers, the free one the last; and four, with one to spare.
+        for lanes in [2, 3] {
+            for fails in [true, false] {
+                let Some(mut rt) = open(lanes) else { return };
+                let (a, b) = (rt.seq_create().unwrap(), rt.seq_create().unwrap());
+                for seq in [a, b] {
+                    rt.step(&[Feed { seq, input: Input::Tokens(&TOKENS), wants_row: false }]).unwrap();
+                }
+                let next = |rt: &mut LlamaRuntime, seq| rt.step(&[Feed { seq, input: Input::Tokens(&[9]), wants_row: true }]).unwrap().remove(0);
+                let want = next(&mut rt, a);
+                assert_eq!((rt.recent.clone(), rt.id(b)), (vec![0], Ok(1)), "one lane decodes, and the other rests beside it");
+                let before = rt.seq_export(b, 8, LOSSLESS).unwrap();
+
+                rt.fail_next_load = fails;
+                let c = rt.seq_create().unwrap();
+                assert!(!rt.fail_next_load, "the idle sequence was to be moved");
+                let placed = if fails { (Ok(1), Ok(2)) } else { (Ok(2), Ok(1)) };
+                assert_eq!((rt.id(b), rt.id(c)), placed, "{lanes} lanes, the move fails: {fails}");
+                let mut buffers: Vec<i32> = rt.seqs.values().map(|st| st.id).chain(rt.free_ids.iter().copied()).collect();
+                buffers.sort_unstable();
+                assert_eq!(buffers, (0..lanes as i32 + 1).collect::<Vec<_>>(), "each buffer has one holder or is free");
+                rt.step(&[Feed { seq: c, input: Input::Tokens(&TOKENS), wants_row: false }]).unwrap();
+                // An export says which buffer its sequence is in, so one that moved is not the same bytes.
+                assert!(!fails || rt.seq_export(b, 8, LOSSLESS).unwrap() == before, "the idle sequence is as it was");
+                let off = next(&mut rt, b).iter().zip(&want).map(|(x, y)| (x - y).abs()).fold(0.0f32, f32::max);
+                let tolerance = if rt.expert_count() > 0 { 2.5 } else { 0.5 };
+                assert!(off < tolerance, "the idle sequence decodes {off} from the lane of the same tokens (tolerance {tolerance})");
+            }
+        }
+    }
+
     /// The state is gone and the length is not, so an export asked for again would seal no
     /// tokens under the length of some.
     #[test]
     fn a_sequence_not_put_back_after_its_export_is_never_exported_again() {
-        let Some(path) = std::env::var_os("SUPERFLUID_TEST_GGUF").map(std::path::PathBuf::from).filter(|p| p.is_file()) else {
-            eprintln!("SKIP: set SUPERFLUID_TEST_GGUF (and SUPERFLUID_LLAMA_LIB) to a GGUF");
-            return;
-        };
-        if let Err(why) = super::sys::load() {
-            eprintln!("SKIP: {why}");
-            return;
-        }
-        let cfg = LlamaConfig { model_path: path, max_seq_len: 256, max_batch: 1, streams: Some(true), ..Default::default() };
-        let mut rt = LlamaRuntime::open(cfg).expect("open gguf");
-        if !rt.streams {
-            eprintln!("SKIP: this model keeps one shared pool (a buffer per lane is for plain attention)");
-            return;
-        }
-        let tokens = [1u32, 2, 3, 4, 5, 6, 7, 8];
+        let Some(mut rt) = open(1) else { return };
         let seqs: Vec<_> = std::iter::from_fn(|| rt.seq_create().ok()).collect();
         assert_eq!(seqs.len(), 2, "every buffer is held");
         for &seq in &seqs {
-            rt.step(&[Feed { seq, input: Input::Tokens(&tokens), wants_row: false }]).unwrap();
+            rt.step(&[Feed { seq, input: Input::Tokens(&TOKENS), wants_row: false }]).unwrap();
         }
         rt.seq_export(seqs[0], 4, LOSSLESS).expect("a prefix, and the sequence put back");
 
