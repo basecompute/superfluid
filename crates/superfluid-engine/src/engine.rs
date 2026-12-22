@@ -41,6 +41,8 @@ pub struct EngineConfig {
     /// How long the mock takes per prompt token it prefills, so a tick with a
     /// long prefill runs long, as on a real engine.
     pub prefill_token_delay: std::time::Duration,
+    /// How long the mock says a decode round took (it does not wait it out).
+    pub decode_round_time: std::time::Duration,
     /// Each tick's prefill chunks and decoding lanes, kept for a test to read.
     pub tick_log: Option<std::sync::Arc<std::sync::Mutex<Vec<TickRecord>>>>,
     pub scripted: Vec<u32>,
@@ -61,6 +63,8 @@ pub struct TickRecord {
     pub prefills: Vec<PrefillRecord>,
     /// The lanes granted decode rounds.
     pub decodes: Vec<u64>,
+    /// The decode rounds run: those of the lane that took the most.
+    pub decode_rounds: u64,
 }
 
 /// A prefill chunk `[start, end)` of a lane's prompt, with each image
@@ -110,6 +114,7 @@ impl Default for EngineConfig {
             media_tokens_per_image: 4,
             media_runs_per_chunk: 0,
             prefill_token_delay: std::time::Duration::ZERO,
+            decode_round_time: std::time::Duration::from_nanos(2_344),
             tick_log: None,
             vocab: 32000,
             kernel_caps: 0b111,

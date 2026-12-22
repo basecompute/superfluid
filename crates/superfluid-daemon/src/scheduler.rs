@@ -551,6 +551,9 @@ struct Lane {
     turn_kept: bool,
     produced_before: u32,
     spec: (u64, u64),
+    /// The tokens a decode round has lately given this lane: above 1 while it
+    /// speculates. None until a tick has shown it.
+    tokens_per_round: Option<f64>,
     /// The request's decode as delivered tick by tick: tokens after its first
     /// tick and the seconds from that tick's end to the last one's, summed over
     /// its spans (a preempted lane starts a new span). A tick hands over all
@@ -976,6 +979,15 @@ impl PrefillBudget {
             self.left = self.left.min(chunk.max(Self::TAIL_FLOOR));
         }
     }
+}
+
+/// The tokens that keep a lane decoding for `rounds` rounds beside a prefill.
+/// A grant counts tokens, and a round of a speculating lane gives several:
+/// granted one a round, it was done in a fraction of the time meant for it
+/// (Qwen3.6-35B-A3B with its MTP head on an M5 Pro: as long as the prefill
+/// beside it, not twice as long).
+fn grant_beside_prefill(rounds: f64, tokens_per_round: Option<f64>, floor: u16) -> u16 {
+    ((rounds * tokens_per_round.unwrap_or(1.0)) as u32).clamp(floor as u32, TICK_DECODE_MAX as u32) as u16
 }
 
 /// `plan` with only its first `keep` admissions, and none of the work of the
@@ -3118,6 +3130,7 @@ impl Scheduler {
             turn_kept: false,
             produced_before,
             spec: spec_before,
+            tokens_per_round: None,
             decode: decode_before,
             decode_ticks: None,
             warm_prefix_first,
@@ -4363,6 +4376,8 @@ impl Scheduler {
         let shape = self.tick_shape;
         let target_secs = tick_target(&shape, self.tick_target_secs, self.lanes.len(), self.max_lanes, finishing);
         self.stats.tick_target_live_ms.store((target_secs * 1000.0).round() as u64, Ordering::Relaxed);
+        // Beside a prefill, the rounds its share of the tick is worth.
+        let mut rounds_beside_prefill: Option<f64> = None;
         let grant_cap: u16 = match (plan.prefills.len(), self.decode_round_secs) {
             (p, Some(c)) if c > 0.0 && !decode_candidates.is_empty() => {
                 if p > 0 {
@@ -4371,8 +4386,13 @@ impl Scheduler {
                         decode_candidates.iter().any(|&i| self.lanes[i].job.class <= crate::qos::INLINE_COMPLETION);
                     let share =
                         if interactive { DECODE_SHARE_BESIDE_PREFILL_INTERACTIVE } else { DECODE_SHARE_BESIDE_PREFILL };
-                    ((prefill_secs * share / c) as u32)
-                        .clamp(shape.beside_prefill as u32, TICK_DECODE_MAX as u32) as u16
+                    let rounds = prefill_secs * share / c;
+                    rounds_beside_prefill = Some(rounds);
+                    decode_candidates
+                        .iter()
+                        .map(|&i| grant_beside_prefill(rounds, self.lanes[i].tokens_per_round, shape.beside_prefill))
+                        .max()
+                        .unwrap_or(shape.beside_prefill)
                 } else {
                     let rounds = ((target_secs / c) as u32).clamp(shape.decode_floor as u32, TICK_DECODE_MAX as u32);
                     let first_out = decode_candidates
@@ -4407,12 +4427,16 @@ impl Scheduler {
         for &li in &decode_candidates {
             let lane = &mut self.lanes[li];
             let background = lane.job.class >= crate::qos::FOREGROUND_AGENT;
+            let grant = match rounds_beside_prefill {
+                Some(rounds) => grant_beside_prefill(rounds, lane.tokens_per_round, shape.beside_prefill),
+                None => grant_cap,
+            };
             let throttled = background && divisor > 1 && !tick_no.is_multiple_of(divisor as u64);
             let want = if throttled {
                 0
             } else {
                 (lane.job.max_tokens - lane.produced)
-                    .min(grant_cap as u32)
+                    .min(grant as u32)
                     .min(decode_left) as u16
             };
             if want > 0 {
@@ -4742,6 +4766,15 @@ impl Scheduler {
                 if let Some(lane) = self.lanes.iter_mut().find(|l| l.tag == emit.lane_tag) {
                     lane.spec.0 += emit.spec.proposed as u64;
                     lane.spec.1 += emit.spec.accepted as u64;
+                }
+            }
+            // A first token from the prefill's logits took no round.
+            let free = u32::from(first_from_prefill.contains(&emit.lane_tag));
+            let rounds = emit.n_tokens.saturating_sub(emit.spec.accepted).saturating_sub(free);
+            if rounds > 0 {
+                if let Some(lane) = self.lanes.iter_mut().find(|l| l.tag == emit.lane_tag) {
+                    let sample = (emit.n_tokens - free) as f64 / rounds as f64;
+                    lane.tokens_per_round = Some(lane.tokens_per_round.map_or(sample, |t| 0.7 * t + 0.3 * sample));
                 }
             }
             if emit.n_tokens > 0 {

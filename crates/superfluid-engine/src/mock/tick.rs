@@ -17,8 +17,6 @@ use crate::rings::{RingError, Rings};
 
 const PREFILL_NS_PER_TOKEN: u64 = 1_563;
 
-const DECODE_NS_PER_ROUND: u64 = 2_344;
-
 /// The runs of `itok` in `prompt` that overlap `[start, end)`, each whole.
 fn placeholder_runs(prompt: &[u32], itok: u32, start: usize, end: usize) -> Vec<(u32, u32)> {
     let mut runs = Vec::new();
@@ -676,11 +674,6 @@ impl MockEngine {
         if !self.cfg.prefill_token_delay.is_zero() && prefill_tokens_ran > 0 {
             std::thread::sleep(self.cfg.prefill_token_delay * prefill_tokens_ran as u32);
         }
-        if let (Some(log), Some(mut r)) = (&self.cfg.tick_log, record) {
-            r.decodes = plan.decodes.iter().filter(|d| d.max_new_tokens > 0).map(|d| d.lane_tag).collect();
-            log.lock().expect("tick log").push(r);
-        }
-
         let mut decode_rounds_ran: u64 = 0;
         for d in &plan.decodes {
             let Some(lane) = self.lanes.get_mut(&d.lane_tag) else {
@@ -882,7 +875,8 @@ impl MockEngine {
             }
             self.pool_used += need;
             self.advance_seq_spaces(seq, new_len, prov_op::DECODE);
-            decode_rounds_ran = decode_rounds_ran.max(n as u64);
+            // A round gives a token and the drafts it accepted.
+            decode_rounds_ran = decode_rounds_ran.max((n - spec.accepted.min(n)) as u64);
             emits.push(LaneEmit {
                 lane_tag: d.lane_tag,
                 token_ref,
@@ -893,6 +887,13 @@ impl MockEngine {
             });
         }
 
+        if let (Some(log), Some(mut r)) = (&self.cfg.tick_log, record) {
+            r.decodes = plan.decodes.iter().filter(|d| d.max_new_tokens > 0).map(|d| d.lane_tag).collect();
+            r.decode_rounds = decode_rounds_ran;
+            log.lock().expect("tick log").push(r);
+        }
+
+        let decode_ns = decode_rounds_ran * self.cfg.decode_round_time.as_nanos() as u64;
         let op_completions: Vec<OpComplete> = std::mem::take(&mut self.completions_pending);
         let status = if !faults.is_empty() {
             tick_status::LANE_ERRORS
@@ -920,9 +921,9 @@ impl MockEngine {
             op_completions: arena_out.push_records(&op_completions),
             // Costs in proportion to the work run, so learned rates do not depend on tick length.
             timings: TickTimings {
-                wall_ns: prefill_tokens_ran * PREFILL_NS_PER_TOKEN + decode_rounds_ran * DECODE_NS_PER_ROUND,
+                wall_ns: prefill_tokens_ran * PREFILL_NS_PER_TOKEN + decode_ns,
                 prefill_ns: prefill_tokens_ran * PREFILL_NS_PER_TOKEN,
-                decode_ns: decode_rounds_ran * DECODE_NS_PER_ROUND,
+                decode_ns,
                 graph_hits: plan.decodes.len() as u32,
                 graph_misses: 0,
             },
