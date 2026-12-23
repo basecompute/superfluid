@@ -536,7 +536,8 @@ fn probe(base: &str, api_key: Option<&str>) -> Probe {
 /// the server has to be reached in and then to answer in.
 fn probe_with(config: ureq::config::Config, base: &str, api_key: Option<&str>, reach: Duration, answer: Duration) -> Probe {
     let url = format!("{base}/v1/models");
-    let agent = if through_proxy(config.proxy(), &url) {
+    let direct = !through_proxy(config.proxy(), &url);
+    let agent = if !direct {
         ureq::Agent::new_with_config(config)
     } else {
         // The connection is made here, as the system says why one cannot be made more exactly
@@ -547,7 +548,14 @@ fn probe_with(config: ureq::config::Config, base: &str, api_key: Option<&str>, r
             Err(down) => return Probe::Down(down),
         }
     };
-    let mut req = agent.get(&url).config().timeout_global(Some(answer)).build();
+    let mut asked = agent.get(&url).config().timeout_global(Some(answer));
+    if direct {
+        // Its one connection is asked once. A redirect was followed only where the server kept
+        // that connection open, and a server that closed it was said to be down; neither now,
+        // and the redirect is the answer, said as any other that is not a model list.
+        asked = asked.max_redirects(0);
+    }
+    let mut req = asked.build();
     if let Some(key) = api_key {
         req = req.header("authorization", &format!("Bearer {key}"));
     }
@@ -580,8 +588,8 @@ fn no_answer() -> String {
     format!("GET /v1/models got no answer within {} s", ANSWER_TIMEOUT.as_secs())
 }
 
-/// Gives the HTTP client the connection [`connect`] made, once: a request that wants another
-/// (a redirect) is not followed.
+/// Gives the HTTP client the connection [`connect`] made, once: the request it is for follows
+/// no redirect, so it wants no other.
 #[derive(Debug)]
 struct Made(std::sync::Mutex<Option<std::net::TcpStream>>);
 
@@ -591,7 +599,7 @@ impl ureq::unversioned::transport::Connector for Made {
     fn connect(&self, details: &ureq::unversioned::transport::ConnectionDetails, _chained: Option<()>) -> Result<Option<Wire>, ureq::Error> {
         let made = self.0.lock().unwrap_or_else(|e| e.into_inner()).take();
         let Some(stream) = made else {
-            return Err(std::io::Error::new(std::io::ErrorKind::NotConnected, "the server sent the request elsewhere").into());
+            return Err(std::io::Error::new(std::io::ErrorKind::NotConnected, "the one connection made to the server was already used").into());
         };
         if details.config.no_delay() {
             stream.set_nodelay(true)?;
@@ -610,6 +618,18 @@ struct Wire {
 }
 
 impl Wire {
+    /// The time a read or write has, or the client's error for having none left. The client's
+    /// own transport gives a read another second at that point ([`NextTimeout::not_zero`]),
+    /// each time it is asked, so an answer that trickles in outlived the time it had.
+    ///
+    /// [`NextTimeout::not_zero`]: ureq::unversioned::transport::NextTimeout::not_zero
+    fn left(timeout: ureq::unversioned::transport::NextTimeout) -> Result<Option<Duration>, ureq::Error> {
+        if timeout.after.is_zero() {
+            return Err(ureq::Error::Timeout(timeout.reason));
+        }
+        Ok(timeout.not_zero().map(|t| *t))
+    }
+
     /// `e` as the client's error: a read or write that ran out of time comes back as one that
     /// would block (Unix) or one that timed out (Windows).
     fn failed(e: std::io::Error, timeout: ureq::unversioned::transport::NextTimeout) -> ureq::Error {
@@ -628,14 +648,14 @@ impl ureq::unversioned::transport::Transport for Wire {
     fn transmit_output(&mut self, amount: usize, timeout: ureq::unversioned::transport::NextTimeout) -> Result<(), ureq::Error> {
         use std::io::Write;
         use ureq::unversioned::transport::Buffers;
-        self.stream.set_write_timeout(timeout.not_zero().map(|t| *t))?;
+        self.stream.set_write_timeout(Wire::left(timeout)?)?;
         self.stream.write_all(&self.buffers.output()[..amount]).map_err(|e| Wire::failed(e, timeout))
     }
 
     fn await_input(&mut self, timeout: ureq::unversioned::transport::NextTimeout) -> Result<bool, ureq::Error> {
         use std::io::Read;
         use ureq::unversioned::transport::Buffers;
-        self.stream.set_read_timeout(timeout.not_zero().map(|t| *t))?;
+        self.stream.set_read_timeout(Wire::left(timeout)?)?;
         let amount = self.stream.read(self.buffers.input_append_buf()).map_err(|e| Wire::failed(e, timeout))?;
         self.buffers.input_appended(amount);
         Ok(amount > 0)
@@ -1682,6 +1702,78 @@ mod tests {
         assert_eq!(down.why, "GET /v1/models got no answer within 5 s");
         assert!(!down.no_route && started.elapsed() < Duration::from_secs(3), "{:?}", started.elapsed());
         assert_eq!(taken.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn a_read_or_write_with_no_time_left_is_not_given_more() {
+        use std::io::Write;
+        use ureq::unversioned::transport::{time, LazyBuffers, NextTimeout, Transport};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let stream = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (mut server, _) = listener.accept().unwrap();
+        // An answer still arriving when its time is up: the bytes wait on the connection.
+        server.write_all(b"HTTP/1.1 200 OK\r\n").unwrap();
+        let mut wire = Wire { stream, buffers: LazyBuffers::new(1024, 1024) };
+        let within = |after: Duration| NextTimeout { after: time::Duration::from(after), reason: ureq::Timeout::Global };
+        let none_left = within(Duration::ZERO);
+        assert!(matches!(wire.await_input(none_left), Err(ureq::Error::Timeout(ureq::Timeout::Global))));
+        assert!(matches!(wire.transmit_output(0, none_left), Err(ureq::Error::Timeout(ureq::Timeout::Global))));
+        assert!(wire.buffers().input().is_empty(), "nothing was read past the time");
+        // With time left the same bytes are read.
+        assert!(wire.await_input(within(Duration::from_secs(5))).unwrap());
+        assert_eq!(wire.buffers().input(), b"HTTP/1.1 200 OK\r\n");
+    }
+
+    /// A server that answers every `GET` with a redirect to `/v1/models/`, keeping the
+    /// connection open for another request or closing it: where it listens, and how many
+    /// connections and requests it took.
+    fn redirecting_server(keep_open: bool) -> (String, [std::sync::Arc<std::sync::atomic::AtomicUsize>; 2]) {
+        use std::io::{BufRead, Write};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let counts = [std::sync::Arc::new(AtomicUsize::new(0)), std::sync::Arc::new(AtomicUsize::new(0))];
+        let [connections, requests] = counts.clone();
+        std::thread::spawn(move || {
+            for sock in listener.incoming().flatten() {
+                connections.fetch_add(1, Ordering::SeqCst);
+                let requests = std::sync::Arc::clone(&requests);
+                std::thread::spawn(move || {
+                    let mut read = std::io::BufReader::new(sock.try_clone().unwrap());
+                    let mut out = sock;
+                    loop {
+                        let mut first = String::new();
+                        if !read.read_line(&mut first).is_ok_and(|n| n > 0) {
+                            return;
+                        }
+                        let mut line = String::new();
+                        while read.read_line(&mut line).is_ok_and(|n| n > 2) {
+                            line.clear();
+                        }
+                        requests.fetch_add(1, Ordering::SeqCst);
+                        let connection = if keep_open { "keep-alive" } else { "close" };
+                        let _ = write!(out, "HTTP/1.1 307 Temporary Redirect\r\nlocation: /v1/models/\r\ncontent-length: 0\r\nconnection: {connection}\r\n\r\n");
+                        if !keep_open {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+        (base, counts)
+    }
+
+    #[test]
+    fn a_server_asked_directly_is_asked_once_and_a_redirect_is_its_answer() {
+        use std::sync::atomic::Ordering;
+        // Whether the server keeps the connection open decided what a redirect came to: followed
+        // over the open one, and said to be a server that is down over the closed one.
+        for keep_open in [true, false] {
+            let (base, [connections, requests]) = redirecting_server(keep_open);
+            let Probe::Down(down) = probe(&base, None) else { panic!("a redirect is no model list (keep_open: {keep_open})") };
+            assert_eq!(down.why, "GET /v1/models answered HTTP 307", "keep_open: {keep_open}");
+            assert_eq!((connections.load(Ordering::SeqCst), requests.load(Ordering::SeqCst)), (1, 1), "keep_open: {keep_open}");
+        }
     }
 
     #[test]
