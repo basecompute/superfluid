@@ -4,6 +4,112 @@
   "api": "https://api.github.com/repos/ggml-org/llama.cpp/releases/tags/{version}",
   "tested": [
     {
+      "version": "b13718",
+      "published": "2026-12-26",
+      "assets": [
+        {
+          "name": "cudart-llama-b13718-bin-ubuntu-cuda-12.8-x64.tar.gz",
+          "size": 594379728,
+          "sha256": "b6ed884abfb3e0633dfce4ee9fe3c7ec37faa0664b7b5277a007f95b971b7c95"
+        },
+        {
+          "name": "cudart-llama-b13718-bin-ubuntu-cuda-13.5-arm64.tar.gz",
+          "size": 559873913,
+          "sha256": "85f94bb589b40ddf96c7864e6013cc742d90a5819428cf16d0c88c33d4270250"
+        },
+        {
+          "name": "cudart-llama-b13718-bin-ubuntu-cuda-13.5-x64.tar.gz",
+          "size": 444080217,
+          "sha256": "b4116fd7b0a5151d05fb69cc70f4441e0ac271b7ec724361a911580c2046c0bd"
+        },
+        {
+          "name": "cudart-llama-bin-win-cuda-12.4-x64.zip",
+          "size": 391443627,
+          "sha256": "8c79a9b226de4b3cacfd1f83d24f962d0773be79f1e7b75c6af4ded7e32ae1d6"
+        },
+        {
+          "name": "cudart-llama-bin-win-cuda-13.5-x64.zip",
+          "size": 426314199,
+          "sha256": "c2bf4cc202bfbaaa7a0b75f5082457c3811326947bb216059b72839d844e9cba"
+        },
+        {
+          "name": "llama-b13718-bin-macos-arm64.tar.gz",
+          "size": 17924462,
+          "sha256": "51e7cdb802fd2cf885bee0ef85ae0af97c4d39527b25d0cc19825ac86fbfd852"
+        },
+        {
+          "name": "llama-b13718-bin-ubuntu-arm64.tar.gz",
+          "size": 20265659,
+          "sha256": "1c5379eb3ff660da4472248c08b17ea96bba4b433c4350ce69fe2aa017d7891b"
+        },
+        {
+          "name": "llama-b13718-bin-ubuntu-cuda-12.8-x64.tar.gz",
+          "size": 244412626,
+          "sha256": "6b957dfd604038f21d3173ef71cf99f723b7f87168b056dab8a62518e65ee7f7"
+        },
+        {
+          "name": "llama-b13718-bin-ubuntu-cuda-13.5-arm64.tar.gz",
+          "size": 222868103,
+          "sha256": "d72aadf09507dee84dabb8df923bdaaf6db626dcafbe1ea64e87b542f0b4d292"
+        },
+        {
+          "name": "llama-b13718-bin-ubuntu-cuda-13.5-x64.tar.gz",
+          "size": 227636349,
+          "sha256": "1bb9605c179a7833c8fb1ae0904bb828df5b2dfb22ac2fd86b1d70c9d63367de"
+        },
+        {
+          "name": "llama-b13718-bin-ubuntu-sycl-fp16-x64.tar.gz",
+          "size": 87513227,
+          "sha256": "f4b4439a081d17080eb878f450f7d7b3fe530c7e2f372e5d008d68c669b482e1"
+        },
+        {
+          "name": "llama-b13718-bin-ubuntu-sycl-fp32-x64.tar.gz",
+          "size": 87397773,
+          "sha256": "08ea13e033e1f8281751db2c1e69651c224b2fc052e8cb83af0ba0b48d624a36"
+        },
+        {
+          "name": "llama-b13718-bin-ubuntu-vulkan-arm64.tar.gz",
+          "size": 24955973,
+          "sha256": "518447a5f2f35ebe0435269cf0ef2d04dc4113c653fc04afe138370775f4fe18"
+        },
+        {
+          "name": "llama-b13718-bin-ubuntu-vulkan-x64.tar.gz",
+          "size": 29525458,
+          "sha256": "9ca5934106f32a8ddaf6d73553c91fae6402bb880bc48e373e087f0de7037a81"
+        },
+        {
+          "name": "llama-b13718-bin-ubuntu-x64.tar.gz",
+          "size": 24831735,
+          "sha256": "0aeb71e7a2227da4e52ce64b9af50a5eb7d232730f846cd3d586392cbd50e0ff"
+        },
+        {
+          "name": "llama-b13718-bin-win-cpu-x64.zip",
+          "size": 27791604,
+          "sha256": "ca89c205048e38ec40f2408b8b9d1b5092db20c12e1ad4c71596c2c6f96a5c78"
+        },
+        {
+          "name": "llama-b13718-bin-win-cuda-12.4-x64.zip",
+          "size": 392403381,
+          "sha256": "bef620e2868ccc8826c800d74545df261291cd049a501afc9ce07708d61ca49e"
+        },
+        {
+          "name": "llama-b13718-bin-win-cuda-13.5-x64.zip",
+          "size": 229816891,
+          "sha256": "c82712c64e9c43b500985209d66b53414360cecfc157a5c15eabd0a692b8bc48"
+        },
+        {
+          "name": "llama-b13718-bin-win-rocm-10.0-x64.zip",
+          "size": 432798041,
+          "sha256": "9e0aa0f7129370d37f23217fef1d266860bc4743be0210ed3b06300072c99c4c"
+        },
+        {
+          "name": "llama-b13718-bin-win-vulkan-x64.zip",
+          "size": 31191918,
+          "sha256": "5d23e70dfc05201518b05ec7d5b3f475c8a068febf9faf86e79d6d717597f5af"
+        }
+      ]
+    },
+    {
       "version": "b13597",
       "published": "2026-12-22",
       "assets": [
