@@ -398,6 +398,115 @@ pub struct llama_context_params_v4 {
     pub ctx_other: *mut llama_context,
 }
 
+/// `llama_context_params` as llama.cpp lays it out from b13733 on: `type_act`, a third
+/// `ggml_type`, follows `type_v`, and with its padding moves every field after it by
+/// another eight bytes. (b13732's struct, the build before it, is still b13576's.)
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct llama_context_params_v5 {
+    pub n_ctx: u32,
+    pub n_batch: u32,
+    pub n_ubatch: u32,
+    pub n_seq_max: u32,
+    pub n_rs_seq: u32,
+    pub n_outputs_max: u32,
+    pub n_outputs_max_per_seq: u32,
+    pub n_threads: i32,
+    pub n_threads_batch: i32,
+    pub ctx_type: llama_context_type,
+    pub rope_scaling_type: llama_rope_scaling_type,
+    pub pooling_type: llama_pooling_type,
+    pub attention_type: llama_attention_type,
+    pub flash_attn_type: llama_flash_attn_type,
+    pub rope_freq_base: f32,
+    pub rope_freq_scale: f32,
+    pub yarn_ext_factor: f32,
+    pub yarn_attn_factor: f32,
+    pub yarn_beta_fast: f32,
+    pub yarn_beta_slow: f32,
+    pub yarn_orig_ctx: u32,
+    pub cb_eval: ggml_backend_sched_eval_callback,
+    pub cb_eval_user_data: *mut c_void,
+    pub type_k: ggml_type,
+    pub type_v: ggml_type,
+    /// b13733 and later: the type activations are computed in, F32 by default.
+    pub type_act: ggml_type,
+    /// b11480 and later: device cache for experts kept in host memory, 0 = off.
+    pub moe_cache_size: usize,
+    /// b12191 and later: the share of that cache's misses computed on the CPU, 0 = none.
+    pub moe_cache_cpu_share: f32,
+    /// b13576 and later: directory of a file the K/V of sparse attention layers is
+    /// mapped from, null = off.
+    pub kv_offload_dir: *const c_char,
+    pub abort_callback: ggml_abort_callback,
+    pub abort_callback_data: *mut c_void,
+    pub embeddings: bool,
+    pub offload_kqv: bool,
+    pub no_perf: bool,
+    pub op_offload: bool,
+    pub swa_full: bool,
+    pub kv_unified: bool,
+    pub samplers: *mut llama_sampler_seq_config,
+    pub n_samplers: usize,
+    pub ctx_other: *mut llama_context,
+}
+
+/// `llama_context_params` as llama.cpp lays it out from b13758 on: `moe_cache_host_size`
+/// follows `moe_cache_cpu_share` and moves every field after it by another eight
+/// bytes. (b13755's struct, the release before it, is still b13733's.)
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct llama_context_params_v6 {
+    pub n_ctx: u32,
+    pub n_batch: u32,
+    pub n_ubatch: u32,
+    pub n_seq_max: u32,
+    pub n_rs_seq: u32,
+    pub n_outputs_max: u32,
+    pub n_outputs_max_per_seq: u32,
+    pub n_threads: i32,
+    pub n_threads_batch: i32,
+    pub ctx_type: llama_context_type,
+    pub rope_scaling_type: llama_rope_scaling_type,
+    pub pooling_type: llama_pooling_type,
+    pub attention_type: llama_attention_type,
+    pub flash_attn_type: llama_flash_attn_type,
+    pub rope_freq_base: f32,
+    pub rope_freq_scale: f32,
+    pub yarn_ext_factor: f32,
+    pub yarn_attn_factor: f32,
+    pub yarn_beta_fast: f32,
+    pub yarn_beta_slow: f32,
+    pub yarn_orig_ctx: u32,
+    pub cb_eval: ggml_backend_sched_eval_callback,
+    pub cb_eval_user_data: *mut c_void,
+    pub type_k: ggml_type,
+    pub type_v: ggml_type,
+    /// b13733 and later: the type activations are computed in, F32 by default.
+    pub type_act: ggml_type,
+    /// b11480 and later: device cache for experts kept in host memory, 0 = off.
+    pub moe_cache_size: usize,
+    /// b12191 and later: the share of that cache's misses computed on the CPU, 0 = none.
+    pub moe_cache_cpu_share: f32,
+    /// b13758 and later: a host memory tier between that cache and the model files,
+    /// 0 = off.
+    pub moe_cache_host_size: usize,
+    /// b13576 and later: directory of a file the K/V of sparse attention layers is
+    /// mapped from, null = off.
+    pub kv_offload_dir: *const c_char,
+    pub abort_callback: ggml_abort_callback,
+    pub abort_callback_data: *mut c_void,
+    pub embeddings: bool,
+    pub offload_kqv: bool,
+    pub no_perf: bool,
+    pub op_offload: bool,
+    pub swa_full: bool,
+    pub kv_unified: bool,
+    pub samplers: *mut llama_sampler_seq_config,
+    pub n_samplers: usize,
+    pub ctx_other: *mut llama_context,
+}
+
 library_api! {
     fn llama_backend_init();
     fn llama_max_devices() -> usize;
@@ -407,7 +516,7 @@ library_api! {
     fn llama_model_load_from_file(path_model: *const c_char, params: llama_model_params) -> *mut llama_model;
     fn llama_model_free(model: *mut llama_model);
     fn llama_init_from_model(model: *mut llama_model, params: llama_context_params) -> *mut llama_context;
-    // The same two functions under the b11480, b12191 and b13576 layouts: which pair to
+    // The same two functions under the b11480, b12191, b13576, b13733 and b13758 layouts: which pair to
     // call is decided once, from the defaults the library returns (see `ContextLayout`).
     fn llama_context_default_params_v2() -> llama_context_params_v2 = "llama_context_default_params";
     fn llama_init_from_model_v2(model: *mut llama_model, params: llama_context_params_v2) -> *mut llama_context = "llama_init_from_model";
@@ -415,6 +524,10 @@ library_api! {
     fn llama_init_from_model_v3(model: *mut llama_model, params: llama_context_params_v3) -> *mut llama_context = "llama_init_from_model";
     fn llama_context_default_params_v4() -> llama_context_params_v4 = "llama_context_default_params";
     fn llama_init_from_model_v4(model: *mut llama_model, params: llama_context_params_v4) -> *mut llama_context = "llama_init_from_model";
+    fn llama_context_default_params_v5() -> llama_context_params_v5 = "llama_context_default_params";
+    fn llama_init_from_model_v5(model: *mut llama_model, params: llama_context_params_v5) -> *mut llama_context = "llama_init_from_model";
+    fn llama_context_default_params_v6() -> llama_context_params_v6 = "llama_context_default_params";
+    fn llama_init_from_model_v6(model: *mut llama_model, params: llama_context_params_v6) -> *mut llama_context = "llama_init_from_model";
     fn llama_free(ctx: *mut llama_context);
     fn llama_model_get_vocab(model: *const llama_model) -> *const llama_vocab;
     fn llama_model_size(model: *const llama_model) -> u64;
@@ -799,15 +912,18 @@ unsafe fn returned(getter: *const ()) -> Returned {
 compile_error!("superfluid: the llama.cpp adapter reads llama.cpp's parameter defaults on AArch64 and x86-64 only");
 
 /// How the library lays out `llama_context_params`: as the builds up to b11479
-/// do, with the field b11480 inserted, with the one b12191 added after it, or with
-/// the one b13576 added after that. Told from the defaults the library returns,
-/// read at the declared offsets of each layout.
+/// do, with the field b11480 inserted, with the one b12191 added after it, with
+/// the one b13576 added after that, or with those b13733 and then b13758 added
+/// before it. Told from the defaults the library returns, read at the declared
+/// offsets of each layout.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ContextLayout {
     V1,
     V2,
     V3,
     V4,
+    V5,
+    V6,
 }
 
 macro_rules! field {
@@ -869,6 +985,14 @@ fn context_layout_of(context: &[u8]) -> Result<ContextLayout, String> {
     if wrong_fields(&v4).is_empty() {
         return Ok(ContextLayout::V4);
     }
+    let v5: [(&str, i64, i64); 16] = context_fields!(context, llama_context_params_v5);
+    if wrong_fields(&v5).is_empty() {
+        return Ok(ContextLayout::V5);
+    }
+    let v6: [(&str, i64, i64); 16] = context_fields!(context, llama_context_params_v6);
+    if wrong_fields(&v6).is_empty() {
+        return Ok(ContextLayout::V6);
+    }
     Err(as_v1.join("; "))
 }
 
@@ -903,6 +1027,8 @@ fn longer_than_declared(context: &Returned, layout: ContextLayout, model: &Retur
         ContextLayout::V2 => std::mem::size_of::<llama_context_params_v2>(),
         ContextLayout::V3 => std::mem::size_of::<llama_context_params_v3>(),
         ContextLayout::V4 => std::mem::size_of::<llama_context_params_v4>(),
+        ContextLayout::V5 => std::mem::size_of::<llama_context_params_v5>(),
+        ContextLayout::V6 => std::mem::size_of::<llama_context_params_v6>(),
     };
     let past = |r: &Returned, size: usize| r.0[size..].iter().any(|&b| b != FILL);
     if past(context, context_size) {
@@ -1087,6 +1213,44 @@ mod tests {
         assert_eq!(std::mem::offset_of!(llama_context_params_v4, samplers), 160);
         assert_eq!(std::mem::offset_of!(llama_context_params_v4, n_samplers), 168);
         assert_eq!(std::mem::offset_of!(llama_context_params_v4, ctx_other), 176);
+        // b13733's layout, as offsetof on its include/llama.h gives: type_act, a third
+        // four-byte enum after type_v, and four bytes of padding before moe_cache_size.
+        assert_eq!(std::mem::offset_of!(llama_context_params_v5, type_k), 104);
+        assert_eq!(std::mem::offset_of!(llama_context_params_v5, type_v), 108);
+        assert_eq!(std::mem::offset_of!(llama_context_params_v5, type_act), 112);
+        assert_eq!(std::mem::offset_of!(llama_context_params_v5, moe_cache_size), 120);
+        assert_eq!(std::mem::offset_of!(llama_context_params_v5, moe_cache_cpu_share), 128);
+        assert_eq!(std::mem::offset_of!(llama_context_params_v5, kv_offload_dir), 136);
+        assert_eq!(std::mem::offset_of!(llama_context_params_v5, abort_callback), 144);
+        assert_eq!(std::mem::offset_of!(llama_context_params_v5, abort_callback_data), 152);
+        assert_eq!(std::mem::offset_of!(llama_context_params_v5, embeddings), 160);
+        assert_eq!(std::mem::offset_of!(llama_context_params_v5, offload_kqv), 161);
+        assert_eq!(std::mem::offset_of!(llama_context_params_v5, no_perf), 162);
+        assert_eq!(std::mem::offset_of!(llama_context_params_v5, op_offload), 163);
+        assert_eq!(std::mem::offset_of!(llama_context_params_v5, swa_full), 164);
+        assert_eq!(std::mem::offset_of!(llama_context_params_v5, kv_unified), 165);
+        assert_eq!(std::mem::offset_of!(llama_context_params_v5, samplers), 168);
+        assert_eq!(std::mem::offset_of!(llama_context_params_v5, n_samplers), 176);
+        assert_eq!(std::mem::offset_of!(llama_context_params_v5, ctx_other), 184);
+        // b13758's layout, likewise: moe_cache_host_size between moe_cache_cpu_share and
+        // kv_offload_dir. The defaults cannot tell that order (all are zero), so it is
+        // pinned here.
+        assert_eq!(std::mem::offset_of!(llama_context_params_v6, type_act), 112);
+        assert_eq!(std::mem::offset_of!(llama_context_params_v6, moe_cache_size), 120);
+        assert_eq!(std::mem::offset_of!(llama_context_params_v6, moe_cache_cpu_share), 128);
+        assert_eq!(std::mem::offset_of!(llama_context_params_v6, moe_cache_host_size), 136);
+        assert_eq!(std::mem::offset_of!(llama_context_params_v6, kv_offload_dir), 144);
+        assert_eq!(std::mem::offset_of!(llama_context_params_v6, abort_callback), 152);
+        assert_eq!(std::mem::offset_of!(llama_context_params_v6, abort_callback_data), 160);
+        assert_eq!(std::mem::offset_of!(llama_context_params_v6, embeddings), 168);
+        assert_eq!(std::mem::offset_of!(llama_context_params_v6, offload_kqv), 169);
+        assert_eq!(std::mem::offset_of!(llama_context_params_v6, no_perf), 170);
+        assert_eq!(std::mem::offset_of!(llama_context_params_v6, op_offload), 171);
+        assert_eq!(std::mem::offset_of!(llama_context_params_v6, swa_full), 172);
+        assert_eq!(std::mem::offset_of!(llama_context_params_v6, kv_unified), 173);
+        assert_eq!(std::mem::offset_of!(llama_context_params_v6, samplers), 176);
+        assert_eq!(std::mem::offset_of!(llama_context_params_v6, n_samplers), 184);
+        assert_eq!(std::mem::offset_of!(llama_context_params_v6, ctx_other), 192);
         assert_eq!(std::mem::offset_of!(llama_batch, n_tokens), 0);
         assert_eq!(std::mem::offset_of!(llama_batch, token), 8);
         assert_eq!(std::mem::offset_of!(llama_batch, embd), 16);
@@ -1159,6 +1323,20 @@ mod tests {
         b13576.truncate(RETURN_ROOM);
         assert_eq!(context_layout_of(&b13576), Ok(ContextLayout::V4));
         assert_eq!(std::mem::size_of::<llama_context_params_v4>(), std::mem::size_of::<llama_context_params_v3>() + 8);
+        // b13733 on: type_act (F32, which is 0) and its padding after type_v.
+        let at = std::mem::offset_of!(llama_context_params_v5, type_act);
+        let mut b13733 = b13576.clone();
+        b13733.splice(at..at, [0u8; 8]);
+        b13733.truncate(RETURN_ROOM);
+        assert_eq!(context_layout_of(&b13733), Ok(ContextLayout::V5));
+        assert_eq!(std::mem::size_of::<llama_context_params_v5>(), std::mem::size_of::<llama_context_params_v4>() + 8);
+        // b13758 on: moe_cache_host_size (0) after moe_cache_cpu_share.
+        let at = std::mem::offset_of!(llama_context_params_v6, moe_cache_host_size);
+        let mut b13758 = b13733.clone();
+        b13758.splice(at..at, [0u8; 8]);
+        b13758.truncate(RETURN_ROOM);
+        assert_eq!(context_layout_of(&b13758), Ok(ContextLayout::V6));
+        assert_eq!(std::mem::size_of::<llama_context_params_v6>(), std::mem::size_of::<llama_context_params_v5>() + 8);
         // What b12202 showed read as v1: the bools land where v1 has n_samplers.
         let as_v1: [(&str, i64, i64); 16] = context_fields!(&b12191, llama_context_params);
         assert!(wrong_fields(&as_v1).iter().any(|w| w.starts_with("llama_context_params.offload_kqv defaults to 0")), "{as_v1:?}");
@@ -1277,6 +1455,23 @@ mod tests {
                     assert_eq!(v4.moe_cache_cpu_share, 0.0, "b12191's field, none by default");
                     assert!(v4.kv_offload_dir.is_null(), "b13576's field, off by default");
                     as_v1!(v4)
+                }
+                ContextLayout::V5 => {
+                    let v5 = llama_context_default_params_v5();
+                    assert_eq!(v5.moe_cache_size, 0, "b11480's field, off by default");
+                    assert_eq!(v5.moe_cache_cpu_share, 0.0, "b12191's field, none by default");
+                    assert!(v5.kv_offload_dir.is_null(), "b13576's field, off by default");
+                    assert_eq!(v5.type_act, GGML_TYPE_F32, "b13733's field, F32 by default");
+                    as_v1!(v5)
+                }
+                ContextLayout::V6 => {
+                    let v6 = llama_context_default_params_v6();
+                    assert_eq!(v6.moe_cache_size, 0, "b11480's field, off by default");
+                    assert_eq!(v6.moe_cache_cpu_share, 0.0, "b12191's field, none by default");
+                    assert!(v6.kv_offload_dir.is_null(), "b13576's field, off by default");
+                    assert_eq!(v6.type_act, GGML_TYPE_F32, "b13733's field, F32 by default");
+                    assert_eq!(v6.moe_cache_host_size, 0, "b13758's field, off by default");
+                    as_v1!(v6)
                 }
             };
             (c, llama_model_default_params())
