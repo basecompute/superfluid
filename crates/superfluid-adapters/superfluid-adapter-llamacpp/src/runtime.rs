@@ -920,6 +920,16 @@ impl LlamaRuntime {
                         fill!(cp);
                         sys::llama_init_from_model_v4(model, cp)
                     }
+                    sys::ContextLayout::V5 => {
+                        let mut cp = sys::llama_context_default_params_v5();
+                        fill!(cp);
+                        sys::llama_init_from_model_v5(model, cp)
+                    }
+                    sys::ContextLayout::V6 => {
+                        let mut cp = sys::llama_context_default_params_v6();
+                        fill!(cp);
+                        sys::llama_init_from_model_v6(model, cp)
+                    }
                 }
             }
         };
