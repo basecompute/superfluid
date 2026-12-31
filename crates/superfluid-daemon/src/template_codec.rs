@@ -255,6 +255,17 @@ impl TemplateCodec {
         self.verified
     }
 
+    /// The text a call's body opens with on a delimited wire inside a marker pair (`<function=`
+    /// after `<tool_call>`), by which a call written without the opening marker is known.
+    pub(crate) fn call_opening_text(&self) -> Option<&str> {
+        let ToolWire::Delimited(d) = &self.tool_wire else {
+            return None;
+        };
+        let framed = self.markers.iter().any(|(_, _, ch)| *ch == channel::TOOL_CALL);
+        let text = d.name_open();
+        (framed && text.len() >= 4 && text.starts_with('<')).then_some(text)
+    }
+
     pub fn tool_wire_kind(&self) -> &'static str {
         match &self.tool_wire {
             ToolWire::Envelope(e) => e.name(),
@@ -703,7 +714,11 @@ impl TextCodec for TemplateCodec {
         if let Some(ids) = self.atem {
             return Box::new(crate::atem::AtemChannelizer::new(self.inner.tokenizer(), ids));
         }
-        Box::new(Segmenter::new(self.markers.clone()).with_names(self.channel_names.clone()))
+        let seg = Segmenter::new(self.markers.clone()).with_names(self.channel_names.clone());
+        match self.call_opening_text() {
+            Some(text) => Box::new(crate::codec::UnopenedCalls::new(seg, self.inner.tokenizer(), text)),
+            None => Box::new(seg),
+        }
     }
 
     fn parse_tool_call_with(

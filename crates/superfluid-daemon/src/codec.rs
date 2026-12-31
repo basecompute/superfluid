@@ -1028,6 +1028,11 @@ impl Delims {
         (rest.len() - hold, false)
     }
 
+    /// The text a call's body opens with, before the function's name.
+    pub(crate) fn name_open(&self) -> &str {
+        &self.name_open
+    }
+
     pub(crate) fn parse(&self, raw: &str, schemas: Option<&ToolSchemas>) -> Option<(String, String)> {
         let i = raw.find(&self.name_open)?;
         let j = i + self.name_open.len();
@@ -2365,6 +2370,113 @@ impl Channelizer for Segmenter {
             self.active = Some(i);
             self.name_at = None;
         }
+    }
+}
+
+/// A [`Segmenter`] for a wire whose call body opens with text of its own (`<function=`). A model
+/// on it sometimes writes a call without the marker that opens one (Qwen3-Coder: `<function=…>`
+/// with no `<tool_call>` before it, and `</tool_call>` after). A line of text that begins with the
+/// opening text opens the tool-call channel as the marker would; the call ends at the closing
+/// marker, or with the output.
+///
+/// Only a line's beginning counts, so the opening text quoted inside a sentence stays text. Text
+/// that may still turn out to open a call is held back, as `AtemChannelizer` holds a header.
+pub struct UnopenedCalls {
+    inner: Segmenter,
+    tok: std::sync::Arc<dyn superfluid_engine::Tokenizer>,
+    opens_with: Vec<u8>,
+    held: Vec<u32>,
+    held_text: Vec<u8>,
+    line_start: bool,
+}
+
+impl UnopenedCalls {
+    pub fn new(inner: Segmenter, tok: std::sync::Arc<dyn superfluid_engine::Tokenizer>, opens_with: &str) -> UnopenedCalls {
+        UnopenedCalls {
+            inner,
+            tok,
+            opens_with: opens_with.as_bytes().to_vec(),
+            held: Vec::new(),
+            held_text: Vec::new(),
+            line_start: true,
+        }
+    }
+
+    /// `run` after `out`, as part of its last run where that is the same channel still open.
+    fn push(out: &mut Vec<Run>, run: Run) {
+        match out.last_mut() {
+            Some(last) if last.channel == run.channel && !last.closes => {
+                last.span.extend(run.span);
+                last.text.extend(run.text);
+                last.closes = run.closes;
+            }
+            _ => out.push(run),
+        }
+    }
+
+    /// What is held is text after all.
+    fn release(&mut self, out: &mut Vec<Run>) {
+        if self.held.is_empty() {
+            return;
+        }
+        self.line_start = self.held_text.last() == Some(&b'\n');
+        self.held_text.clear();
+        let text = std::mem::take(&mut self.held);
+        Self::push(out, Run { span: Vec::new(), text, channel: crate::wal::channel::TEXT, closes: false });
+    }
+}
+
+impl Channelizer for UnopenedCalls {
+    fn split(&mut self, tokens: &[u32]) -> Vec<Run> {
+        use crate::wal::channel::{TEXT, TOOL_CALL};
+        let mut out: Vec<Run> = Vec::new();
+        for &t in tokens {
+            if self.inner.current_channel() != TEXT || self.inner.is_marker(t) {
+                self.release(&mut out);
+                for run in self.inner.split(&[t]) {
+                    Self::push(&mut out, run);
+                }
+                // After a block, or a stray marker, text begins afresh.
+                self.line_start |= self.inner.current_channel() == TEXT;
+                continue;
+            }
+            let bytes = self.tok.token_bytes(t);
+            if bytes.is_empty() && self.held.is_empty() {
+                Self::push(&mut out, Run { span: vec![t], text: vec![t], channel: TEXT, closes: false });
+                continue;
+            }
+            self.held.push(t);
+            self.held_text.extend(bytes);
+            let lead = self.held_text.iter().take_while(|b| b.is_ascii_whitespace()).count();
+            let (space, body) = self.held_text.split_at(lead);
+            let begins_a_line = self.line_start || space.contains(&b'\n');
+            if begins_a_line && body.starts_with(&self.opens_with) {
+                self.inner.prime(TOOL_CALL);
+                self.held_text.clear();
+                self.line_start = false;
+                let text = std::mem::take(&mut self.held);
+                Self::push(&mut out, Run { span: vec![t], text, channel: TOOL_CALL, closes: false });
+            } else if begins_a_line && self.opens_with.starts_with(body) {
+                Self::push(&mut out, Run { span: vec![t], text: Vec::new(), channel: TEXT, closes: false });
+            } else {
+                Self::push(&mut out, Run { span: vec![t], text: Vec::new(), channel: TEXT, closes: false });
+                self.release(&mut out);
+            }
+        }
+        out
+    }
+
+    fn current_channel(&self) -> u32 {
+        self.inner.current_channel()
+    }
+
+    fn prime(&mut self, channel: u32) {
+        self.inner.prime(channel);
+    }
+
+    fn finish(&mut self) -> Vec<u32> {
+        self.held_text.clear();
+        std::mem::take(&mut self.held)
     }
 }
 
@@ -4127,6 +4239,14 @@ impl TextCodec for ChatMlCodec {
             crate::wal::channel::TOOL_CALL,
         ));
         markers
+    }
+
+    fn channelizer(&self) -> Box<dyn Channelizer> {
+        let seg = Segmenter::new(self.channel_markers());
+        match self.tool_source().and_then(|t| t.call_opening_text()) {
+            Some(text) => Box::new(UnopenedCalls::new(seg, self.inner.tokenizer(), text)),
+            None => Box::new(seg),
+        }
     }
 
     fn turn_separator(&self) -> Option<Vec<u32>> {

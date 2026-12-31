@@ -1866,6 +1866,76 @@ fn adjacent_xml_calls_keep_their_own_arguments() {
     assert_eq!(stream_finish(&events), "tool_calls");
 }
 
+/// Qwen3-Coder sometimes writes `<function=…>` with no `<tool_call>` before it.
+#[test]
+fn a_call_written_without_its_opening_marker_is_a_call() {
+    let call = |k: usize| format!("<function=f>\n<parameter=a>\n{k}\n</parameter>\n</function>\n");
+    for (case, script, calls, text) in [
+        ("closed", format!("I'll look.\n\n{}</tool_call><|im_end|>", call(1)), vec![1], "I'll look."),
+        ("first thing written", format!("{}</tool_call><|im_end|>", call(2)), vec![2], ""),
+        ("not closed either", format!("Looking.\n{}<|im_end|>", call(3)), vec![3], "Looking."),
+        (
+            "two, the second with its marker",
+            format!("{}</tool_call>\n<tool_call>\n{}</tool_call><|im_end|>", call(4), call(5)),
+            vec![4, 5],
+            "",
+        ),
+        ("two, neither with its marker", format!("{}</tool_call>\n{}</tool_call><|im_end|>", call(6), call(7)), vec![6, 7], ""),
+    ] {
+        let want: Vec<(String, Option<serde_json::Value>)> =
+            calls.iter().map(|k| ("f".to_string(), Some(serde_json::json!({"a": k})))).collect();
+
+        let stack = spawn_scripted_qwen_stack(&script);
+        let (status, _h, raw) = http(stack.addr, "POST", "/v1/chat/completions", &chat_body(XML_CALL_TOOLS));
+        assert_eq!(status, 200, "{case}: {raw}");
+        let got: Vec<_> = streamed_calls(&raw).into_iter().map(|(n, a)| (n, json_of(&a))).collect();
+        assert_eq!(got, want, "{case}, streamed: {raw}");
+        let (events, _) = stream_events(&raw);
+        assert_eq!(stream_finish(&events), "tool_calls", "{case}: {raw}");
+        let content: String = events.iter().filter_map(|e| e["choices"][0]["delta"]["content"].as_str()).collect();
+        assert_eq!(content.trim(), text, "{case}, streamed: {raw}");
+
+        let stack = spawn_scripted_qwen_stack(&script);
+        let body = chat_body(XML_CALL_TOOLS).replace(r#""stream":true"#, r#""stream":false"#);
+        let (status, _h, raw) = http(stack.addr, "POST", "/v1/chat/completions", &body);
+        assert_eq!(status, 200, "{case}: {raw}");
+        let reply: serde_json::Value = serde_json::from_str(&raw).expect("a JSON reply");
+        let choice = &reply["choices"][0];
+        let got: Vec<_> = choice["message"]["tool_calls"]
+            .as_array()
+            .map(|calls| {
+                calls
+                    .iter()
+                    .map(|c| (c["function"]["name"].as_str().unwrap_or("").to_string(), json_of(c["function"]["arguments"].as_str().unwrap_or(""))))
+                    .collect()
+            })
+            .unwrap_or_default();
+        assert_eq!(got, want, "{case}: {raw}");
+        assert_eq!(choice["finish_reason"], "tool_calls", "{case}: {raw}");
+        assert_eq!(choice["message"]["content"].as_str().unwrap_or("").trim(), text, "{case}: {raw}");
+    }
+}
+
+/// Only a line that begins with the call's opening text opens one.
+#[test]
+fn the_opening_text_of_a_call_inside_a_line_stays_text() {
+    for text in [
+        "Write <function=f> to call it.",
+        "A call looks like `<function=f>`.\nThat is all.",
+        "<functions are not calls>\n<fun>\n< function=f>",
+        "Ends on a line break\n<funct",
+    ] {
+        let stack = spawn_scripted_qwen_stack(&format!("{text}<|im_end|>"));
+        let (status, _h, raw) = http(stack.addr, "POST", "/v1/chat/completions", &chat_body(XML_CALL_TOOLS));
+        assert_eq!(status, 200, "{raw}");
+        let (events, _) = stream_events(&raw);
+        let content: String = events.iter().filter_map(|e| e["choices"][0]["delta"]["content"].as_str()).collect();
+        assert_eq!(content, text, "{raw}");
+        assert!(streamed_calls(&raw).is_empty(), "{raw}");
+        assert_eq!(stream_finish(&events), "stop", "{raw}");
+    }
+}
+
 #[test]
 fn an_xml_call_is_finished_before_the_text_after_it() {
     let script: String = (0..REPEATS)
