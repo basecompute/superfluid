@@ -704,6 +704,10 @@ impl TextCodec for TemplateCodec {
     }
 
     fn channelizer(&self) -> Box<dyn Channelizer> {
+        self.channelizer_for(&[])
+    }
+
+    fn channelizer_for(&self, callable: &[String]) -> Box<dyn Channelizer> {
         if let Some(ids) = self.harmony {
             return Box::new(crate::harmony::HarmonyChannelizer::new(self.inner.tokenizer(), ids));
         }
@@ -714,8 +718,8 @@ impl TextCodec for TemplateCodec {
             return Box::new(crate::atem::AtemChannelizer::new(self.inner.tokenizer(), ids));
         }
         let seg = Segmenter::new(self.markers.clone()).with_names(self.channel_names.clone());
-        match self.unopened_call_texts() {
-            Some(texts) => Box::new(crate::codec::UnopenedCalls::new(seg, self.inner.tokenizer(), texts)),
+        match self.unopened_call_texts().filter(|_| !callable.is_empty()) {
+            Some(texts) => Box::new(crate::codec::UnopenedCalls::new(seg, self.inner.tokenizer(), texts, callable)),
             None => Box::new(seg),
         }
     }

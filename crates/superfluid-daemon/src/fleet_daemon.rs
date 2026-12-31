@@ -393,7 +393,7 @@ fn generate(d: &Dispatch, bus: &SessionBus, job: &GenerateJob) -> Result<LaneEve
         None => MAX_WALL_MS,
     };
     let sink = OutputSink { codec: &d.codec, store: &d.store, bus, tool_lease_ms: d.tool_lease_ms };
-    let mut out = LaneOutput::new(&d.codec, job.extras.open_channel, 0);
+    let mut out = LaneOutput::new(&d.codec, job.extras.open_channel, 0, &job.extras.callable_tools());
     let terminators = d.codec.turn_terminators();
     let (mut produced, mut fin) = (0u32, finish::NONE);
     let mut failure: Option<DaemonError> = None;
