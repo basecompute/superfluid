@@ -2472,13 +2472,20 @@ pub struct UnopenedCalls {
     scan: Scan,
     /// The keys read in the held call, as offsets into it.
     keys: Vec<(usize, usize)>,
+    /// Where the value being read began.
+    value_at: usize,
 }
 
 /// Where text stands in its line and among Markdown code fences.
 #[derive(Debug, Clone, Copy)]
 struct Lines {
-    /// Only whitespace so far on this line, then perhaps `run`.
+    /// Nothing so far on this line but whitespace and list or quote markers, then perhaps `run`.
     head: bool,
+    /// A list or quote marker stands at the line's head (`- `, `1. `, `>`): a fence may open
+    /// after it, and a call does not begin there.
+    marked: bool,
+    /// A list marker that is not one yet.
+    marker: Marker,
     /// The fence characters at the line's head: which, and how many.
     run: (u8, u16),
     /// The fence that is open: its character and its length.
@@ -2487,13 +2494,23 @@ struct Lines {
     closing: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Marker {
+    None,
+    /// The digits of an ordered item, before their `.` or `)`.
+    Digits,
+    /// A bullet, or an ordered item's `.` or `)`: a marker once a space follows.
+    WantsSpace,
+}
+
 impl Lines {
     fn start() -> Lines {
-        Lines { head: true, run: (0, 0), fence: None, closing: false }
+        Lines { head: true, marked: false, marker: Marker::None, run: (0, 0), fence: None, closing: false }
     }
 
+    /// Whether a call may begin here: the line's very head.
     fn begins_a_line(&self) -> bool {
-        self.head && self.run.1 == 0
+        self.head && self.run.1 == 0 && !self.marked && self.marker == Marker::None
     }
 
     fn in_fence(&self) -> bool {
@@ -2521,6 +2538,23 @@ impl Lines {
         }
     }
 
+    /// One byte at a line's head, before any fence run: whether the line is at its head still.
+    fn at_head(&mut self, b: u8) -> bool {
+        match (self.marker, b) {
+            (Marker::WantsSpace, b' ' | b'\t') => {
+                (self.marker, self.marked) = (Marker::None, true);
+            }
+            (Marker::Digits, b'0'..=b'9') => {}
+            (Marker::Digits, b'.' | b')') => self.marker = Marker::WantsSpace,
+            (Marker::None, b' ' | b'\t' | b'\r') => {}
+            (Marker::None, b'>') => self.marked = true,
+            (Marker::None, b'-' | b'*' | b'+') => self.marker = Marker::WantsSpace,
+            (Marker::None, b'0'..=b'9') => self.marker = Marker::Digits,
+            _ => return false,
+        }
+        true
+    }
+
     fn take(&mut self, bytes: &[u8]) {
         for &b in bytes {
             if b == b'\n' {
@@ -2531,9 +2565,9 @@ impl Lines {
                     self.fence = None;
                 }
                 self.new_line();
-            } else if self.head && (b == b'`' || b == b'~') && (self.run.1 == 0 || self.run.0 == b) {
+            } else if self.head && self.marker == Marker::None && (b == b'`' || b == b'~') && (self.run.1 == 0 || self.run.0 == b) {
                 self.run = (b, self.run.1.saturating_add(1));
-            } else if self.begins_a_line() && b.is_ascii_whitespace() {
+            } else if self.head && self.run.1 == 0 && self.at_head(b) {
             } else {
                 if self.head {
                     self.end_run();
@@ -2585,6 +2619,7 @@ impl UnopenedCalls {
             begins: 0,
             scan: Scan::Opening,
             keys: Vec::new(),
+            value_at: 0,
         }
     }
 
@@ -2658,6 +2693,22 @@ impl UnopenedCalls {
         named && seen == parsed && clean
     }
 
+    /// Whether `value` holds `closes` and, after it, a line that begins with `opens`.
+    fn spans_two_calls(value: &[u8], opens: &[u8], closes: &[u8]) -> bool {
+        let find = |from: usize, needle: &[u8]| value[from..].windows(needle.len()).position(|w| w == needle).map(|i| from + i);
+        let Some(mut at) = (!closes.is_empty()).then(|| find(0, closes)).flatten() else {
+            return false;
+        };
+        while let Some(open) = find(at, opens) {
+            let line = value[..open].iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1);
+            if line >= at && value[line..open].iter().all(u8::is_ascii_whitespace) {
+                return true;
+            }
+            at = open + 1;
+        }
+        false
+    }
+
     /// Reads on in the held call from where the last token left it.
     fn read_held(&mut self) -> Held {
         let call = &self.held_text[self.begins..];
@@ -2701,7 +2752,8 @@ impl UnopenedCalls {
                 Scan::Key { at, seen } => match call[seen..].iter().position(|b| *b == b'>' || *b == b'<' || b.is_ascii_whitespace()) {
                     Some(i) if call[seen + i] == b'>' && seen + i > at => {
                         self.keys.push((at, seen + i));
-                        self.scan = Scan::Value(seen + i + 1);
+                        self.value_at = seen + i + 1;
+                        self.scan = Scan::Value(self.value_at);
                     }
                     Some(_) => return Held::NotACall,
                     None => {
@@ -2710,6 +2762,9 @@ impl UnopenedCalls {
                     }
                 },
                 Scan::Value(from) => match find(from, value_ends) {
+                    // A value that holds the end of a call and then a line that opens one: more
+                    // likely an argument left unclosed, and the next call's argument end.
+                    Some(end) if Self::spans_two_calls(&call[self.value_at..end], opens, closes) => return Held::NotACall,
                     Some(end) => self.scan = Scan::Between(end + value_ends.len()),
                     None => {
                         // The end may be cut by the next token: look again from its first byte.
@@ -5605,6 +5660,38 @@ mod unopened_call_tests {
         for not in ["```", "~~~~", "```` x"] {
             let open = format!("````\n{not}\n{f}\n");
             assert_eq!(read(&open, &["f"]), vec![(TEXT, open.clone())], "{not:?}");
+        }
+    }
+
+    /// An argument left unclosed must not take the next call for its value.
+    #[test]
+    fn an_unclosed_argument_does_not_swallow_the_call_after_it() {
+        let g = call("g", "b", "2");
+        let text = format!("<function=f>\n<parameter=a>\n1\n</function>\n\n{g}");
+        assert_eq!(read(&text, &["f", "g"]), vec![(TEXT, text.clone())]);
+        // A value that only quotes the end of a call, or a call's opening inside a line, is a value.
+        for value in ["see\n</function>\nhere", "</function> then <function=g> inline", "<function=g>\nfirst, with no end before it"] {
+            let f = call("f", "a", value);
+            assert_eq!(read(&f, &["f", "g"]), vec![(TOOL_CALL, f.clone())], "{value:?}");
+        }
+    }
+
+    /// A fence opens after a list or quote marker too; missing that one flips every fence after.
+    #[test]
+    fn a_fence_in_a_list_item_is_a_fence() {
+        let (f, g) = (call("f", "a", "1"), call("g", "b", "2"));
+        for item in ["- ```sh\n  echo hello\n  ```", "1. ```sh\n   echo hello\n   ```", "> ```sh\n> echo hello\n> ```", "* - ```\n    x\n    ```"] {
+            let example = format!("Examples:\n\n{item}\n\nXML example:\n\n```\n{f}\n```\n");
+            assert_eq!(read(&example, &["f", "g"]), vec![(TEXT, example.clone())], "{item:?}");
+            let then = format!("{example}\n{g}");
+            assert_eq!(read(&then, &["f", "g"]), vec![(TEXT, format!("{example}\n")), (TOOL_CALL, g.clone())], "{item:?}");
+        }
+        // A call does not begin after a marker, and what only looks like one is not a marker.
+        let listed = format!("- {f}");
+        assert_eq!(read(&listed, &["f"]), vec![(TEXT, listed.clone())]);
+        for plain in ["-```\n", "1.5\n", "--- \n", "2026\n"] {
+            let then = format!("{plain}{f}");
+            assert_eq!(read(&then, &["f"]), vec![(TEXT, plain.to_string()), (TOOL_CALL, f.clone())], "{plain:?}");
         }
     }
 

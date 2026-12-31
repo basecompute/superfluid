@@ -2059,6 +2059,12 @@ fn only_a_whole_call_to_a_declared_tool_outside_a_fence_is_a_call() {
         ("a value on its key's line", "<function=f>\n<parameter=a>1</parameter>\n</function>\n".to_string()),
         ("a longer fence around a fenced example", format!("````md\n```xml\n{f}```\n````\n")),
         ("a tilde fence", format!("~~~\n{f}~~~\n")),
+        // An argument left unclosed must not take the call after it for its value.
+        (
+            "an unclosed argument before another call",
+            "<function=f>\n<parameter=a>\n1\n</function>\n\n<function=g>\n<parameter=b>\n2\n</parameter>\n</function>\n".to_string(),
+        ),
+        ("a fence in a list item, then a fenced example", format!("Examples:\n\n- ```sh\n  echo hello\n  ```\n\nXML example:\n\n```\n{f}```\n")),
     ] {
         for stream in [true, false] {
             let stack = spawn_scripted_qwen_stack(&format!("{script}<|im_end|>"));
@@ -2079,6 +2085,32 @@ fn only_a_whole_call_to_a_declared_tool_outside_a_fence_is_a_call() {
             assert_eq!(calls, 0, "{case}, stream {stream}: {raw}");
             assert_eq!(finish, "stop", "{case}, stream {stream}: {raw}");
         }
+    }
+
+    // After a fence in a list item and a fenced example, the real call is the one returned.
+    let example = format!("Examples:\n\n- ```sh\n  echo hello\n  ```\n\nXML example:\n\n```\n{f}```\n\n");
+    let g = "<function=g>\n<parameter=b>\n2\n</parameter>\n</function>\n";
+    for stream in [true, false] {
+        let stack = spawn_scripted_qwen_stack(&format!("{example}{g}<|im_end|>"));
+        let body = chat_body(XML_CALL_TOOLS).replace(r#""stream":true"#, &format!(r#""stream":{stream}"#));
+        let (status, _h, raw) = http(stack.addr, "POST", "/v1/chat/completions", &body);
+        assert_eq!(status, 200, "{raw}");
+        let (content, calls) = if stream {
+            let (events, _) = stream_events(&raw);
+            let content: String = events.iter().filter_map(|e| e["choices"][0]["delta"]["content"].as_str()).collect();
+            (content, streamed_calls(&raw).into_iter().map(|(n, a)| (n, json_of(&a))).collect::<Vec<_>>())
+        } else {
+            let reply: serde_json::Value = serde_json::from_str(&raw).expect("a JSON reply");
+            let m = &reply["choices"][0]["message"];
+            let calls = m["tool_calls"].as_array().cloned().unwrap_or_default();
+            let calls = calls
+                .iter()
+                .map(|c| (c["function"]["name"].as_str().unwrap_or("").to_string(), json_of(c["function"]["arguments"].as_str().unwrap_or(""))))
+                .collect();
+            (m["content"].as_str().unwrap_or("").to_string(), calls)
+        };
+        assert_eq!(calls, vec![("g".to_string(), Some(serde_json::json!({"b": 2})))], "stream {stream}: {raw}");
+        assert_eq!(content.trim_end(), example.trim_end(), "stream {stream}: {raw}");
     }
 
     // A call after the fence closes is one.
