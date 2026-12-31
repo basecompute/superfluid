@@ -667,6 +667,20 @@ fn qwen3_coder_is_asked_for_the_calls_its_template_writes() {
     assert!(!first.contains("return a json object"), "the built-in prompt, for a model without a template: {first}");
 }
 
+/// Nemotron 3 Nano's template has Qwen3-Coder's guard, `tools is iterable and tools | length > 0`.
+#[test]
+fn nemotron_3_nano_loads_and_renders_a_request_without_tools() {
+    let source = include_str!("../../../tests/fixtures/chat_templates/nemotron_3_nano.jinja");
+    let template = TemplateCodec::from_tokenizer(over_template(source)).expect("its template is used");
+    let msgs = [ChatMessage::new(role::USER, "q")];
+    for tools in [vec![], vec![PROBE_TOOL.to_string()]] {
+        let prompt = template.render_prompt_structured_with(&msgs, &tools, &serde_json::Map::new());
+        let prompt = template.decode(&prompt.expect("the template renders"));
+        assert!(prompt.contains("<|im_start|>user\nq<|im_end|>"), "{prompt}");
+        assert_eq!(prompt.contains("<tools>"), !tools.is_empty(), "{prompt}");
+    }
+}
+
 #[test]
 fn a_default_persona_is_not_added_where_there_is_no_system_message() {
     let source = format!(
