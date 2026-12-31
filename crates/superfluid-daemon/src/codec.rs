@@ -90,6 +90,16 @@ pub trait TextCodec: Send {
         out
     }
 
+    fn decode_tool(&self, tokens: &[u32]) -> String {
+        let mut s = Utf8Stream::default();
+        let mut out = String::new();
+        for &t in tokens {
+            out.push_str(&s.push(&self.tool_token_bytes(t)));
+        }
+        out.push_str(&s.flush());
+        out
+    }
+
     fn stream_prologue(&self) -> Vec<u32> {
         Vec::new()
     }

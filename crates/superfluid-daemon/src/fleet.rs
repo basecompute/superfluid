@@ -1186,7 +1186,11 @@ impl FleetHead {
         let schemas = crate::codec::ToolSchemas::from_jsons(tools);
         let mut segments = Vec::new();
         for run in chan.split(&gen.tokens) {
-            let text = codec.decode(&run.text);
+            let text = if run.channel == crate::wal::channel::TOOL_CALL {
+                codec.decode_tool(&run.text)
+            } else {
+                codec.decode(&run.text)
+            };
             let tool = if run.channel == crate::wal::channel::TOOL_CALL && run.closes {
                 codec.parse_tool_call_with(&text, Some(&schemas))
             } else {
@@ -1202,7 +1206,13 @@ impl FleetHead {
         }
         let held = chan.finish();
         if !held.is_empty() {
-            segments.push(FleetSegment { channel: chan.current_channel(), text: codec.decode(&held), tool: None });
+            let ch = chan.current_channel();
+            let text = if ch == crate::wal::channel::TOOL_CALL {
+                codec.decode_tool(&held)
+            } else {
+                codec.decode(&held)
+            };
+            segments.push(FleetSegment { channel: ch, text, tool: None });
         }
         Ok(segments)
     }
