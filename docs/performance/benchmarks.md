@@ -80,6 +80,38 @@ At temperature 0 a reply is the same text as the runtime's own server gives unti
 - Median TTFT roughly doubles from one to eight lanes on both runtimes.
 - A larger `--max-batch` costs nothing per tick, but the KV pool is sized for every lane.
 
+## First-token time for simultaneous requests on CUDA
+
+With one short prompt, Superfluid returned the first token sooner on both GPUs. With four prompts sent together, its median time to first token (TTFT) was higher. In each of five rounds on the RTX 5090, one Superfluid stream started in 9–10 ms and the other three in 38–43 ms. On llama-server all four started in 23–26 ms. Aggregate throughput alone hides that difference.
+
+| GPU | Concurrent requests | Superfluid TTFT (ms) | llama-server TTFT (ms) | Superfluid tok/s | llama-server tok/s |
+|---|---:|---:|---:|---:|---:|
+| RTX 5090 | 1 | 8.7 | 13.8 | 389 | 364 |
+| RTX 5090 | 4 | 39.8 | 24.4 | 1,167 | 1,183 |
+| GB10 | 1 | 30.3 | 35.7 | 78 | 73 |
+| GB10 | 4 | 127.8 | 70.2 | 280 | 274 |
+
+**Setup.** Superfluid 0.2.12 and standalone llama-server used the same llama.cpp b13597 CUDA 13.5 build and [Qwen3-4B Q4_K_M GGUF](https://huggingface.co/Qwen/Qwen3-4B-GGUF/tree/bc640142c66e1fdd12af0bd68f40445458f3869b). Each GPU ran separately on Linux in Docker, with the client on loopback. The 5090 (driver 595.112.07) was otherwise idle. Another model was resident on the GB10 (driver 580.178.04).
+
+| Server | Options |
+|---|---|
+| Superfluid | `--max-batch 4 --max-context 1536 --speculate off --llamacpp-n-gpu-layers 99`, with `--llamacpp-lib` pointing to the CUDA build |
+| llama-server | `-np 4 -c 6144 -ngl 99 -kvu --kv-unified-per-slot 1536` |
+
+**Method.** Start each server fresh for each of five rounds, alternating which runs first. Stream raw `/v1/completions` with `temperature: 0` and `max_tokens: 128`. Discard a warm-up request, measure one request (73–74 prompt tokens), then release four clients from a barrier (79–82 tokens each). All replies counted from 11 through 42 in 128 tokens.
+
+```python
+from hashlib import sha256
+
+def prompt(round_index, repeats, client):
+    nonce = sha256(f"{round_index}-{repeats}-{client}".encode()).hexdigest()[:12]
+    return (nonce + "\n" + "Read this document about writing software. " * repeats
+            + "\nCount up from 1 to 500 in order, separated by commas.\n"
+            + "1, 2, 3, 4, 5, 6, 7, 8, 9, 10,")
+```
+
+Use `prompt("warm", 1, 0)`, then `prompt(r, 2, 0)` and `prompt(r, 3, i)` for rounds 0–4 and clients 0–3. Time each request from send to its first nonempty text chunk. Take the median within each batch, then the median of those five values. Throughput is the median aggregate output tokens per second, timed from the first send to the last stream finishing.
+
 ## How to measure
 
 The bench harness is not shipped; the method is.
