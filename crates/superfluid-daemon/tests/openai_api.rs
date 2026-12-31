@@ -2008,6 +2008,42 @@ fn text_shaped_like_a_call_stays_text_where_the_request_can_call_nothing() {
     assert_eq!(reply["choices"][0]["text"], block, "{raw}");
 }
 
+/// `/v1/messages` turns tools off with `tool_choice: {"type": "none"}`.
+#[test]
+fn text_shaped_like_a_call_stays_text_where_messages_turns_tools_off() {
+    let block = "<function=f>\n<parameter=a>\n1\n</parameter>\n</function>\n";
+    // The route leaves the template's thinking on: the reply opens in its reasoning block.
+    let script = format!("Hm.\n</think>\n\n{block}<|im_end|>");
+    let body = |choice: &str, stream: bool| {
+        format!(
+            r#"{{"model":"mock-model","max_tokens":8000,"stream":{stream},"messages":[{{"role":"user","content":"go"}}],{choice}
+                "tools":[{{"name":"f","input_schema":{{"type":"object","properties":{{"a":{{"type":"integer"}}}}}}}}]}}"#
+        )
+    };
+    for (choice, called) in [(r#""tool_choice":{"type":"none"},"#, false), (r#""tool_choice":{"type":"auto"},"#, true), ("", true)] {
+        let stack = spawn_scripted_qwen_stack(&script);
+        let (status, _h, raw) = http(stack.addr, "POST", "/v1/messages", &body(choice, false));
+        assert_eq!(status, 200, "{choice}: {raw}");
+        let reply: serde_json::Value = serde_json::from_str(&raw).expect("a JSON reply");
+        let blocks = reply["content"].as_array().expect("content blocks");
+        let text: String = blocks.iter().filter(|b| b["type"] == "text").filter_map(|b| b["text"].as_str()).collect();
+        let uses = blocks.iter().filter(|b| b["type"] == "tool_use").count();
+        assert_eq!(uses, usize::from(called), "{choice}: {raw}");
+        assert_eq!(text.contains("<function=f>"), !called, "{choice}: {raw}");
+        assert_eq!(reply["stop_reason"], if called { "tool_use" } else { "end_turn" }, "{choice}: {raw}");
+        if !called {
+            assert_eq!(text.trim_start(), block, "{choice}: {raw}");
+        }
+
+        let stack = spawn_scripted_qwen_stack(&script);
+        let (status, _h, raw) = http(stack.addr, "POST", "/v1/messages", &body(choice, true));
+        assert_eq!(status, 200, "{choice}: {raw}");
+        assert_eq!(raw.contains(r#""type":"tool_use""#), called, "{choice}, streamed: {raw}");
+        let stop = if called { r#""stop_reason":"tool_use""# } else { r#""stop_reason":"end_turn""# };
+        assert!(raw.contains(stop), "{choice}, streamed: {raw}");
+    }
+}
+
 /// With a tool to call: an example in a code fence, a call that is cut off, and one that names
 /// no declared tool are all text.
 #[test]
@@ -2018,6 +2054,11 @@ fn only_a_whole_call_to_a_declared_tool_outside_a_fence_is_a_call() {
         ("cut off after the name", "<function=f>\n".to_string()),
         ("cut off after an argument", "<function=f>\n<parameter=a>\n123\n</parameter>\n".to_string()),
         ("a tool that was not declared", f.replace("=f>", "=h>")),
+        // The parser asks for the template's line break after a key: without it the
+        // arguments it gives are not the ones written.
+        ("a value on its key's line", "<function=f>\n<parameter=a>1</parameter>\n</function>\n".to_string()),
+        ("a longer fence around a fenced example", format!("````md\n```xml\n{f}```\n````\n")),
+        ("a tilde fence", format!("~~~\n{f}~~~\n")),
     ] {
         for stream in [true, false] {
             let stack = spawn_scripted_qwen_stack(&format!("{script}<|im_end|>"));

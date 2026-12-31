@@ -9,6 +9,8 @@ use std::sync::Arc;
 pub(crate) struct BlockPrompt {
     pub system: Option<String>,
     pub tools: Vec<String>,
+    /// The request declares tools and turns them off.
+    pub tool_choice_none: bool,
     pub messages: Vec<BlockMessage>,
     pub temperature: Option<f32>,
     pub top_p: Option<f32>,
@@ -85,6 +87,7 @@ pub(crate) struct Built {
     pub seed_drawn: bool,
     pub pins: Vec<(usize, u64)>,
     pub tool_schemas: Option<std::sync::Arc<crate::codec::ToolSchemas>>,
+    pub tool_choice_none: bool,
 }
 
 fn common_prefix(a: &[u32], b: &[u32]) -> usize {
@@ -240,6 +243,7 @@ pub(crate) fn build_session(
             seed_drawn,
             pins,
             tool_schemas,
+            tool_choice_none: req.tool_choice_none,
         });
     }
 
@@ -339,6 +343,7 @@ pub(crate) fn build_session(
         seed_drawn,
         pins,
         tool_schemas,
+        tool_choice_none: req.tool_choice_none,
     })
 }
 
@@ -405,6 +410,7 @@ pub(crate) fn generate(
     let mut extras = inference::extras_of(None, None, None, &op.for_daemon(daemon), model);
     extras.seed_drawn = built.seed_drawn;
     extras.tool_schemas = built.tool_schemas.clone();
+    extras.tool_choice_none = built.tool_choice_none;
     let generated =
         daemon.generate_streaming_ex(built.session, max_tokens, extras, |ev| on_event(ev))?;
     let pinned = pinned_breakpoints(daemon, built);
@@ -443,6 +449,7 @@ pub(crate) fn stream(
         let mut extras = inference::extras_of(None, None, None, &op.for_daemon(&daemon), &model);
         extras.seed_drawn = built.seed_drawn;
         extras.tool_schemas = built.tool_schemas.clone();
+        extras.tool_choice_none = built.tool_choice_none;
         let generated =
             daemon.generate_streaming_ex(built.session, max_tokens, extras, |event| {
                 send(Event::Committed(event.clone()))

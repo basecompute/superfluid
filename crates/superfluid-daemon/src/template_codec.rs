@@ -257,7 +257,7 @@ impl TemplateCodec {
 
     /// On a delimited wire inside a marker pair (`<function=` after `<tool_call>`), the texts by
     /// which a call written without the opening marker is known.
-    pub(crate) fn unopened_call_texts(&self) -> Option<crate::codec::UnopenedCallTexts> {
+    pub(crate) fn unopened_call_texts(&self) -> Option<(crate::codec::UnopenedCallTexts, crate::codec::Delims)> {
         let ToolWire::Delimited(d) = &self.tool_wire else {
             return None;
         };
