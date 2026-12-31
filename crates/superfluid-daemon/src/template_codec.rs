@@ -255,15 +255,14 @@ impl TemplateCodec {
         self.verified
     }
 
-    /// The text a call's body opens with on a delimited wire inside a marker pair (`<function=`
-    /// after `<tool_call>`), by which a call written without the opening marker is known.
-    pub(crate) fn call_opening_text(&self) -> Option<&str> {
+    /// On a delimited wire inside a marker pair (`<function=` after `<tool_call>`), the texts by
+    /// which a call written without the opening marker is known.
+    pub(crate) fn unopened_call_texts(&self) -> Option<crate::codec::UnopenedCallTexts> {
         let ToolWire::Delimited(d) = &self.tool_wire else {
             return None;
         };
         let framed = self.markers.iter().any(|(_, _, ch)| *ch == channel::TOOL_CALL);
-        let text = d.name_open();
-        (framed && text.len() >= 4 && text.starts_with('<')).then_some(text)
+        d.unopened().filter(|_| framed)
     }
 
     pub fn tool_wire_kind(&self) -> &'static str {
@@ -715,8 +714,8 @@ impl TextCodec for TemplateCodec {
             return Box::new(crate::atem::AtemChannelizer::new(self.inner.tokenizer(), ids));
         }
         let seg = Segmenter::new(self.markers.clone()).with_names(self.channel_names.clone());
-        match self.call_opening_text() {
-            Some(text) => Box::new(crate::codec::UnopenedCalls::new(seg, self.inner.tokenizer(), text)),
+        match self.unopened_call_texts() {
+            Some(texts) => Box::new(crate::codec::UnopenedCalls::new(seg, self.inner.tokenizer(), texts)),
             None => Box::new(seg),
         }
     }

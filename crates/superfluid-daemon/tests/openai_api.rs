@@ -1881,6 +1881,14 @@ fn a_call_written_without_its_opening_marker_is_a_call() {
             "",
         ),
         ("two, neither with its marker", format!("{}</tool_call>\n{}</tool_call><|im_end|>", call(6), call(7)), vec![6, 7], ""),
+        // As the model writes them: neither marker, one call after another.
+        (
+            "three, no marker at all",
+            format!("I'll read each.\n\n{}\n{}\n{}<|im_end|>", call(8), call(9), call(10)),
+            vec![8, 9, 10],
+            "I'll read each.",
+        ),
+        ("no marker, then text", format!("{}\nDone.<|im_end|>", call(11)), vec![11], "Done."),
     ] {
         let want: Vec<(String, Option<serde_json::Value>)> =
             calls.iter().map(|k| ("f".to_string(), Some(serde_json::json!({"a": k})))).collect();
@@ -1914,6 +1922,18 @@ fn a_call_written_without_its_opening_marker_is_a_call() {
         assert_eq!(choice["finish_reason"], "tool_calls", "{case}: {raw}");
         assert_eq!(choice["message"]["content"].as_str().unwrap_or("").trim(), text, "{case}: {raw}");
     }
+}
+
+/// A call with no marker ends at its body's end, not where a value quotes that.
+#[test]
+fn a_value_that_quotes_the_end_of_a_call_does_not_end_one_without_markers() {
+    let tools = r#""tools":[{"type":"function","function":{"name":"f","parameters":{"type":"object","properties":{"a":{"type":"string"}}}}}]"#;
+    let script = "<function=f>\n<parameter=a>\nsee\n</function>\nhere\n</parameter>\n</function>\n<|im_end|>";
+    let stack = spawn_scripted_qwen_stack(script);
+    let (status, _h, raw) = http(stack.addr, "POST", "/v1/chat/completions", &chat_body(tools));
+    assert_eq!(status, 200, "{raw}");
+    let got: Vec<_> = streamed_calls(&raw).into_iter().map(|(n, a)| (n, json_of(&a))).collect();
+    assert_eq!(got, vec![("f".to_string(), Some(serde_json::json!({"a": "see\n</function>\nhere"})))], "{raw}");
 }
 
 /// Only a line that begins with the call's opening text opens one.

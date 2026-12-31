@@ -806,6 +806,21 @@ pub struct Delims {
     key_open: String,
     key_close: String,
     val_close: String,
+    /// The text that ends a call's body (`</function>`), where the template frames calls in
+    /// markers and both renders end with it; empty where that is not known.
+    call_close: String,
+}
+
+/// What tells a call written without its opening marker: see [`UnopenedCalls`].
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct UnopenedCallTexts {
+    /// A call's body opens with this (`<function=`).
+    pub(crate) opens: String,
+    /// And ends with this (`</function>`); empty where it is not known.
+    pub(crate) closes: String,
+    /// An argument opens with this (`<parameter=`) and its value ends with this (`</parameter>`).
+    pub(crate) key_opens: String,
+    pub(crate) value_ends: String,
 }
 
 pub(crate) const S_NAME: &str = "N1nfx";
@@ -874,12 +889,23 @@ pub(crate) fn learn_delims(two: &str, zero: Option<&str>, frame: Option<(&str, &
     if name_open.is_empty() || name_close.is_empty() || key_open.is_empty() || key_close.is_empty() {
         return None;
     }
+    // What both renders end with before the closing marker, from its last tag on.
+    let call_close = frame
+        .zip(zero)
+        .and_then(|((_, close), zero)| {
+            let ends = common_suffix(&two[..two.rfind(close)?], &zero[..zero.rfind(close)?]);
+            let ends = ends.trim_end();
+            let tag = &ends[ends.rfind('<')?..];
+            (tag.len() > 2 && tag.ends_with('>')).then(|| tag.to_string())
+        })
+        .unwrap_or_default();
     Some(Delims {
         name_open,
         name_close,
         key_open,
         key_close,
         val_close,
+        call_close,
     })
 }
 
@@ -1028,9 +1054,17 @@ impl Delims {
         (rest.len() - hold, false)
     }
 
-    /// The text a call's body opens with, before the function's name.
-    pub(crate) fn name_open(&self) -> &str {
-        &self.name_open
+    /// The texts by which a call written without its opening marker is known, where the body
+    /// opens with a tag of its own.
+    pub(crate) fn unopened(&self) -> Option<UnopenedCallTexts> {
+        let value_ends = self.val_close.trim_start();
+        let value_ends = &value_ends[..value_ends.find('>').map_or(value_ends.len(), |i| i + 1)];
+        (self.name_open.len() >= 4 && self.name_open.starts_with('<')).then(|| UnopenedCallTexts {
+            opens: self.name_open.clone(),
+            closes: self.call_close.clone(),
+            key_opens: self.key_open.trim().to_string(),
+            value_ends: value_ends.to_string(),
+        })
     }
 
     pub(crate) fn parse(&self, raw: &str, schemas: Option<&ToolSchemas>) -> Option<(String, String)> {
@@ -1074,6 +1108,7 @@ impl Delims {
             key_open: key_open.into(),
             key_close: key_close.into(),
             val_close: val_close.into(),
+            call_close: String::new(),
         }
     }
 
@@ -2376,30 +2411,44 @@ impl Channelizer for Segmenter {
 /// A [`Segmenter`] for a wire whose call body opens with text of its own (`<function=`). A model
 /// on it sometimes writes a call without the marker that opens one (Qwen3-Coder: `<function=…>`
 /// with no `<tool_call>` before it, and `</tool_call>` after). A line of text that begins with the
-/// opening text opens the tool-call channel as the marker would; the call ends at the closing
-/// marker, or with the output.
+/// opening text opens the tool-call channel as the marker would. Such a call ends where its body
+/// does (`</function>`: the model leaves out the closing marker too, and writes the next call
+/// right after), at the closing marker, or with the output.
 ///
 /// Only a line's beginning counts, so the opening text quoted inside a sentence stays text. Text
 /// that may still turn out to open a call is held back, as `AtemChannelizer` holds a header.
 pub struct UnopenedCalls {
     inner: Segmenter,
     tok: std::sync::Arc<dyn superfluid_engine::Tokenizer>,
-    opens_with: Vec<u8>,
+    texts: UnopenedCallTexts,
     held: Vec<u32>,
     held_text: Vec<u8>,
     line_start: bool,
+    /// The text of the call this opened without a marker, while it is open.
+    unopened: Option<Vec<u8>>,
 }
 
 impl UnopenedCalls {
-    pub fn new(inner: Segmenter, tok: std::sync::Arc<dyn superfluid_engine::Tokenizer>, opens_with: &str) -> UnopenedCalls {
-        UnopenedCalls {
-            inner,
-            tok,
-            opens_with: opens_with.as_bytes().to_vec(),
-            held: Vec::new(),
-            held_text: Vec::new(),
-            line_start: true,
+    pub(crate) fn new(
+        inner: Segmenter,
+        tok: std::sync::Arc<dyn superfluid_engine::Tokenizer>,
+        texts: UnopenedCallTexts,
+    ) -> UnopenedCalls {
+        UnopenedCalls { inner, tok, texts, held: Vec::new(), held_text: Vec::new(), line_start: true, unopened: None }
+    }
+
+    /// Whether `body`, a call's text so far, ends the call: with the closing text, after an
+    /// argument's end or in a call that has none (so not inside a value that quotes it).
+    fn body_ended(&self, body: &[u8]) -> bool {
+        let (closes, key, value_ends) =
+            (self.texts.closes.as_bytes(), self.texts.key_opens.as_bytes(), self.texts.value_ends.as_bytes());
+        if closes.is_empty() || !body.ends_with(closes) {
+            return false;
         }
+        let before = &body[..body.len() - closes.len()];
+        let before = &before[..before.iter().rposition(|b| !b.is_ascii_whitespace()).map_or(0, |i| i + 1)];
+        let has = |needle: &[u8]| !needle.is_empty() && before.windows(needle.len()).any(|w| w == needle);
+        !has(key) || (!value_ends.is_empty() && before.ends_with(value_ends))
     }
 
     /// `run` after `out`, as part of its last run where that is the same channel still open.
@@ -2436,8 +2485,20 @@ impl Channelizer for UnopenedCalls {
                 for run in self.inner.split(&[t]) {
                     Self::push(&mut out, run);
                 }
-                // After a block, or a stray marker, text begins afresh.
-                self.line_start |= self.inner.current_channel() == TEXT;
+                if self.inner.current_channel() == TEXT {
+                    // After a block, or a stray marker, text begins afresh.
+                    self.line_start = true;
+                    self.unopened = None;
+                } else if let Some(mut body) = self.unopened.take() {
+                    body.extend(self.tok.token_bytes(t));
+                    if self.body_ended(&body) {
+                        self.inner.active = None;
+                        self.line_start = true;
+                        Self::push(&mut out, Run { span: Vec::new(), text: Vec::new(), channel: TOOL_CALL, closes: true });
+                    } else {
+                        self.unopened = Some(body);
+                    }
+                }
                 continue;
             }
             let bytes = self.tok.token_bytes(t);
@@ -2450,13 +2511,15 @@ impl Channelizer for UnopenedCalls {
             let lead = self.held_text.iter().take_while(|b| b.is_ascii_whitespace()).count();
             let (space, body) = self.held_text.split_at(lead);
             let begins_a_line = self.line_start || space.contains(&b'\n');
-            if begins_a_line && body.starts_with(&self.opens_with) {
+            let opens_with = self.texts.opens.as_bytes();
+            if begins_a_line && body.starts_with(opens_with) {
                 self.inner.prime(TOOL_CALL);
+                self.unopened = Some(body.to_vec());
                 self.held_text.clear();
                 self.line_start = false;
                 let text = std::mem::take(&mut self.held);
                 Self::push(&mut out, Run { span: vec![t], text, channel: TOOL_CALL, closes: false });
-            } else if begins_a_line && self.opens_with.starts_with(body) {
+            } else if begins_a_line && opens_with.starts_with(body) {
                 Self::push(&mut out, Run { span: vec![t], text: Vec::new(), channel: TEXT, closes: false });
             } else {
                 Self::push(&mut out, Run { span: vec![t], text: Vec::new(), channel: TEXT, closes: false });
@@ -4243,8 +4306,8 @@ impl TextCodec for ChatMlCodec {
 
     fn channelizer(&self) -> Box<dyn Channelizer> {
         let seg = Segmenter::new(self.channel_markers());
-        match self.tool_source().and_then(|t| t.call_opening_text()) {
-            Some(text) => Box::new(UnopenedCalls::new(seg, self.inner.tokenizer(), text)),
+        match self.tool_source().and_then(|t| t.unopened_call_texts()) {
+            Some(texts) => Box::new(UnopenedCalls::new(seg, self.inner.tokenizer(), texts)),
             None => Box::new(seg),
         }
     }
