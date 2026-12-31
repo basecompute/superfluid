@@ -2485,18 +2485,24 @@ fn starving_agent_lane_is_served_within_the_bound() {
     let chat = d.create(None, GenParams::default()).unwrap();
     d.append(chat, None, (50..66).collect()).unwrap();
     d.set_qos(chat, qos::INTERACTIVE_CHAT, false).unwrap();
+    // The chat decodes until it is cancelled and is decoding before the agent starts, so the
+    // agent meets it however long either thread takes to get going. Started together, with a
+    // fixed 3,200 tokens for the chat, an agent whose 320 tokens were done before the chat's
+    // thread arrived (or a chat done before the agent's) ran alone and was never starved.
+    let dd = Arc::clone(&d);
+    let c = std::thread::spawn(move || dd.generate(chat, u32::MAX));
+    while stats.decode_tokens.load(Ordering::Relaxed) == 0 {
+        assert!(!c.is_finished(), "the chat ended before it decoded");
+        std::thread::yield_now();
+    }
     let dd = Arc::clone(&d);
     let a = std::thread::spawn(move || dd.generate(agent, 320));
-    let dd = Arc::clone(&d);
-    let c = std::thread::spawn(move || dd.generate(chat, 3200));
     let a_out = a.join().unwrap().unwrap();
     assert_eq!(a_out.tokens_generated, 320, "the agent completed under contention");
-    assert!(
-        stats.starvation_grants.load(std::sync::atomic::Ordering::Relaxed) >= 1,
-        "the bound fired at least once"
-    );
-    let c_out = c.join().unwrap().unwrap();
-    assert_eq!(c_out.tokens_generated, 3200);
+    assert!(!c.is_finished(), "the chat decodes beside all of the agent");
+    assert!(stats.starvation_grants.load(Ordering::Relaxed) >= 1, "the bound fired at least once");
+    d.cancel_registry().cancel(chat);
+    c.join().unwrap().unwrap();
 }
 
 #[test]
