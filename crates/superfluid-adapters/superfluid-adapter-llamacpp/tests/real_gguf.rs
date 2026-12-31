@@ -282,6 +282,12 @@ fn a_prompt_costs_the_same_whatever_its_token_count() {
             max_seq_len: 2048,
             max_batch: 8,
             streams: Some(false),
+            // The pool is asked for by its size, the eight lanes' worth. Left to be sized, it is
+            // priced by what two trial contexts take from the device's free memory,
+            // which on Metal is one figure for the process: a test beside this one
+            // that makes its context in between is counted into a cell's price, and
+            // the pool then comes out short of the 12k cells filled below (#285).
+            cells_total: 8 * 2048,
             fill_batches,
             ..Default::default()
         })
