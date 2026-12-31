@@ -3592,11 +3592,13 @@ pub struct ChatMlCodec {
     tool_run: std::sync::OnceLock<Option<ToolRunForm>>,
 }
 
-/// How a template that gives consecutive tool results one turn places each: as it is or trimmed.
+/// How a template that gives consecutive tool results one turn places each: as it is or trimmed,
+/// and with the line break between two results before the next one opens (Qwen3.5's) or after
+/// each closes, the last one too (Qwen3-Coder's).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ToolRunForm {
-    AsIs,
-    Trimmed,
+struct ToolRunForm {
+    trimmed: bool,
+    newline_closes: bool,
 }
 
 /// See `ChatMlCodec::assistant_openers`. Qwen3.5 opens only a turn no
@@ -3815,15 +3817,14 @@ impl ChatMlCodec {
             .iter()
             .enumerate()
             .map(|(i, content)| {
-                let (mut span, open) = match i {
-                    0 => (vec![self.im_start], "user\n<tool_response>\n"),
-                    _ => (Vec::new(), "\n<tool_response>\n"),
+                let (mut span, open) = match (i, form.newline_closes) {
+                    (0, _) => (vec![self.im_start], "user\n<tool_response>\n"),
+                    (_, true) => (Vec::new(), "<tool_response>\n"),
+                    (_, false) => (Vec::new(), "\n<tool_response>\n"),
                 };
-                let content = match form {
-                    ToolRunForm::AsIs => content.as_str(),
-                    ToolRunForm::Trimmed => content.trim(),
-                };
-                span.extend(self.inner.encode_pieces(&[(open, false), (content, true), ("\n</tool_response>", false)]));
+                let content = if form.trimmed { content.trim() } else { content.as_str() };
+                let close = if form.newline_closes { "\n</tool_response>\n" } else { "\n</tool_response>" };
+                span.extend(self.inner.encode_pieces(&[(open, false), (content, true), (close, false)]));
                 span
             })
             .collect();
@@ -3851,8 +3852,9 @@ impl ChatMlCodec {
                 ..ChatMessage::new(crate::wal::role::TOOL, r.as_str())
             }));
             let turns = t.render_turns_structured(&msgs, &[])?;
-            [ToolRunForm::AsIs, ToolRunForm::Trimmed]
+            [(false, false), (true, false), (false, true), (true, true)]
                 .into_iter()
+                .map(|(trimmed, newline_closes)| ToolRunForm { trimmed, newline_closes })
                 .find(|form| turns.ends_with(&self.joined_tool_results(&results, *form).concat()))
         })
     }
@@ -3915,8 +3917,12 @@ impl ChatMlCodec {
             // A template may set its own text off from an empty system message (a blank line)
             // that it leaves out where there is none. Only that spacing is taken from the render
             // without one: a default persona it would add there is not.
+            // With tools the turn is the template's own in full: what it says there besides the
+            // tools (Qwen3-Coder's "You are Qwen, ... that can interact with a computer") is
+            // part of how the model was told to call them.
             let absent = system.is_none().then(|| body_for(None)).flatten();
-            return non_empty(vec![(absent.filter(|a| a.trim() == empty.trim()).unwrap_or(empty), false)]);
+            let taken = absent.filter(|a| !tools.is_empty() || a.trim() == empty.trim());
+            return non_empty(vec![(taken.unwrap_or(empty), false)]);
         };
         let reference = body_for(Some(sys))?;
         let body = body_for(Some(CONTENT_STAND_IN))?;
@@ -4296,13 +4302,14 @@ impl TextCodec for ChatMlCodec {
     }
 
     fn render_tool_result(&self, _name: &str, content: &str) -> Option<Vec<u32>> {
+        // A template that ends each result of a run with a line break ends a lone one so too.
+        let close = match self.tool_run_form() {
+            Some(ToolRunForm { newline_closes: true, .. }) => "\n</tool_response>\n",
+            _ => "\n</tool_response>",
+        };
         Some(self.turn(
             crate::wal::role::USER,
-            &[
-                Piece::Framing("<tool_response>\n"),
-                Piece::Content(content),
-                Piece::Framing("\n</tool_response>"),
-            ],
+            &[Piece::Framing("<tool_response>\n"), Piece::Content(content), Piece::Framing(close)],
         ))
     }
 

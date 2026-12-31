@@ -585,10 +585,11 @@ fn over_template(template: &str) -> Arc<dyn Tokenizer> {
     })
 }
 
-const CHATML_TEMPLATES: [(&str, &str); 3] = [
+const CHATML_TEMPLATES: [(&str, &str); 4] = [
     ("bienenelfe_mini", include_str!("../../../tests/fixtures/chat_templates/bienenelfe_mini.jinja")),
     ("qwen3_5", include_str!("../../../tests/fixtures/chat_templates/qwen3_5.jinja")),
     ("qwen3_6", include_str!("../../../tests/fixtures/chat_templates/qwen3_6.jinja")),
+    ("qwen3_coder", QWEN3_CODER),
 ];
 
 /// The tokens of `results` given one after another, the way the daemon appends them.
@@ -756,7 +757,9 @@ fn no_fork_or_trim_ends_inside_a_turn_of_joined_results() {
         let tokens = d.store().lock().unwrap().session(parent).unwrap().tokens.clone();
         assert_eq!(ends.len(), 2, "{name}");
         assert!(before < ends[0] && ends[1] == tokens.len(), "{name}: {ends:?}");
-        assert!(tokens[..ends[0]].ends_with(&"</tool_response>".bytes().map(u32::from).collect::<Vec<_>>()), "{name}");
+        // Qwen3-Coder's template ends each result with a line break.
+        let first = String::from_utf8(tokens[before..ends[0]].iter().filter_map(|&t| u8::try_from(t).ok()).collect()).unwrap();
+        assert!(first.trim_end_matches('\n').ends_with("</tool_response>"), "{name}: {first:?}");
         d.append_message(parent, role::USER, "go on".into()).unwrap();
 
         let last = d.read(parent, 0).unwrap().len() as u64;
