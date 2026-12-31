@@ -1182,8 +1182,8 @@ impl FleetHead {
         self.append(session_id, &prompt)?;
         let gen = self.generate(session_id, max_new_tokens, max_wall_ms)?;
 
-        let mut chan = crate::codec::primed_channelizer(codec, &prompt);
         let schemas = crate::codec::ToolSchemas::from_jsons(tools);
+        let mut chan = crate::codec::primed_channelizer_for(codec, &prompt, &schemas.names());
         let mut segments = Vec::new();
         for run in chan.split(&gen.tokens) {
             let text = codec.decode(&run.text);

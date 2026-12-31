@@ -1404,6 +1404,7 @@ pub(crate) fn extras_of(
         ignore_eos: false,
         seed_drawn: false,
         tool_schemas: None,
+        tool_choice_none: false,
     }
 }
 
@@ -2973,6 +2974,7 @@ pub(crate) async fn chat(
         }
         let tool_schemas = crate::codec::ToolSchemas::of_values(&req.tools);
         extras.tool_schemas = tool_schemas.clone();
+        extras.tool_choice_none = choice == ToolChoice::None;
         let handles = RequestHandles::new(
             &daemon,
             grammar_handle_for(&daemon, &req, &choice)?,
@@ -3168,6 +3170,7 @@ async fn chat_stream(
             }
             let tool_schemas = crate::codec::ToolSchemas::of_values(&req.tools);
             extras.tool_schemas = tool_schemas.clone();
+            extras.tool_choice_none = choice == ToolChoice::None;
             let frag =
                 crate::tool_fragment::ToolCallStream::new(if choice == ToolChoice::None {
                     crate::tool_fragment::ToolFragmentMode::None
@@ -3815,6 +3818,7 @@ pub(crate) fn chat_once(
     }
     let tool_schemas = crate::codec::ToolSchemas::of_values(&req.tools);
     extras.tool_schemas = tool_schemas.clone();
+    extras.tool_choice_none = choice == ToolChoice::None;
     let handles = RequestHandles::new(
         daemon,
         grammar_handle_for(daemon, req, &choice)?,

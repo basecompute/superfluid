@@ -1866,6 +1866,299 @@ fn adjacent_xml_calls_keep_their_own_arguments() {
     assert_eq!(stream_finish(&events), "tool_calls");
 }
 
+/// Qwen3-Coder sometimes writes `<function=…>` with no `<tool_call>` before it.
+#[test]
+fn a_call_written_without_its_opening_marker_is_a_call() {
+    let call = |k: usize| format!("<function=f>\n<parameter=a>\n{k}\n</parameter>\n</function>\n");
+    for (case, script, calls, text) in [
+        ("closed", format!("I'll look.\n\n{}</tool_call><|im_end|>", call(1)), vec![1], "I'll look."),
+        ("first thing written", format!("{}</tool_call><|im_end|>", call(2)), vec![2], ""),
+        ("not closed either", format!("Looking.\n{}<|im_end|>", call(3)), vec![3], "Looking."),
+        (
+            "two, the second with its marker",
+            format!("{}</tool_call>\n<tool_call>\n{}</tool_call><|im_end|>", call(4), call(5)),
+            vec![4, 5],
+            "",
+        ),
+        ("two, neither with its marker", format!("{}</tool_call>\n{}</tool_call><|im_end|>", call(6), call(7)), vec![6, 7], ""),
+        // As the model writes them: neither marker, one call after another.
+        (
+            "three, no marker at all",
+            format!("I'll read each.\n\n{}\n{}\n{}<|im_end|>", call(8), call(9), call(10)),
+            vec![8, 9, 10],
+            "I'll read each.",
+        ),
+        ("no marker, then text", format!("{}\nDone.<|im_end|>", call(11)), vec![11], "Done."),
+    ] {
+        let want: Vec<(String, Option<serde_json::Value>)> =
+            calls.iter().map(|k| ("f".to_string(), Some(serde_json::json!({"a": k})))).collect();
+
+        let stack = spawn_scripted_qwen_stack(&script);
+        let (status, _h, raw) = http(stack.addr, "POST", "/v1/chat/completions", &chat_body(XML_CALL_TOOLS));
+        assert_eq!(status, 200, "{case}: {raw}");
+        let got: Vec<_> = streamed_calls(&raw).into_iter().map(|(n, a)| (n, json_of(&a))).collect();
+        assert_eq!(got, want, "{case}, streamed: {raw}");
+        let (events, _) = stream_events(&raw);
+        assert_eq!(stream_finish(&events), "tool_calls", "{case}: {raw}");
+        let content: String = events.iter().filter_map(|e| e["choices"][0]["delta"]["content"].as_str()).collect();
+        assert_eq!(content.trim(), text, "{case}, streamed: {raw}");
+
+        let stack = spawn_scripted_qwen_stack(&script);
+        let body = chat_body(XML_CALL_TOOLS).replace(r#""stream":true"#, r#""stream":false"#);
+        let (status, _h, raw) = http(stack.addr, "POST", "/v1/chat/completions", &body);
+        assert_eq!(status, 200, "{case}: {raw}");
+        let reply: serde_json::Value = serde_json::from_str(&raw).expect("a JSON reply");
+        let choice = &reply["choices"][0];
+        let got: Vec<_> = choice["message"]["tool_calls"]
+            .as_array()
+            .map(|calls| {
+                calls
+                    .iter()
+                    .map(|c| (c["function"]["name"].as_str().unwrap_or("").to_string(), json_of(c["function"]["arguments"].as_str().unwrap_or(""))))
+                    .collect()
+            })
+            .unwrap_or_default();
+        assert_eq!(got, want, "{case}: {raw}");
+        assert_eq!(choice["finish_reason"], "tool_calls", "{case}: {raw}");
+        assert_eq!(choice["message"]["content"].as_str().unwrap_or("").trim(), text, "{case}: {raw}");
+    }
+}
+
+/// The other routes read the same channels: calls with no marker at all are calls there too.
+#[test]
+fn calls_written_without_markers_are_calls_on_the_responses_and_messages_routes() {
+    let call = |k: usize| format!("<function=f>\n<parameter=a>\n{k}\n</parameter>\n</function>\n");
+    let script = format!("I'll read each.\n\n{}\n{}\n{}<|im_end|>", call(0), call(1), call(2));
+
+    let stack = spawn_scripted_qwen_stack(&script);
+    let body = r#"{"model":"mock-model","input":"go","stream":true,"reasoning":{"effort":"none"},"max_output_tokens":8000,
+        "tools":[{"type":"function","name":"f","parameters":{"type":"object","properties":{"a":{"type":"integer"}}}}]}"#;
+    let (status, _h, raw) = http(stack.addr, "POST", "/v1/responses", body);
+    assert_eq!(status, 200, "{raw}");
+    let data = responses_data(&raw);
+    let done: Vec<_> = data.iter().filter(|d| d["type"] == "response.function_call_arguments.done").collect();
+    assert_eq!(done.len(), 3, "{raw}");
+    let terminal = data.iter().find(|d| d["type"] == "response.completed").expect("completed");
+    let output = terminal["response"]["output"].as_array().unwrap();
+    let stored: Vec<_> = output.iter().filter(|i| i["type"] == "function_call").collect();
+    assert_eq!(stored.len(), 3, "{raw}");
+    for k in 0..3 {
+        assert_eq!(done[k]["arguments"], format!("{{\"a\":{k}}}"), "call {k}: {raw}");
+        assert_eq!(stored[k]["name"], "f", "stored call {k}: {raw}");
+        assert_eq!(stored[k]["arguments"], format!("{{\"a\":{k}}}"), "stored call {k}: {raw}");
+    }
+    assert!(!terminal["response"].to_string().contains("<function="), "a call left as text: {raw}");
+
+    // This route leaves the template's thinking on: the reply opens in its reasoning block, and
+    // the calls come after it closes.
+    let stack = spawn_scripted_qwen_stack(&format!("Three files.\n</think>\n\n{script}"));
+    let body = r#"{"model":"mock-model","max_tokens":8000,"messages":[{"role":"user","content":"go"}],
+        "tools":[{"name":"f","input_schema":{"type":"object","properties":{"a":{"type":"integer"}}}}]}"#;
+    let (status, _h, raw) = http(stack.addr, "POST", "/v1/messages", body);
+    assert_eq!(status, 200, "{raw}");
+    let reply: serde_json::Value = serde_json::from_str(&raw).expect("a JSON reply");
+    let blocks = reply["content"].as_array().expect("content blocks");
+    let uses: Vec<_> = blocks.iter().filter(|b| b["type"] == "tool_use").collect();
+    assert_eq!(uses.len(), 3, "{raw}");
+    for (k, u) in uses.iter().enumerate() {
+        assert_eq!(u["name"], "f", "{raw}");
+        assert_eq!(u["input"], serde_json::json!({"a": k}), "{raw}");
+    }
+    let text: String = blocks.iter().filter(|b| b["type"] == "text").filter_map(|b| b["text"].as_str()).collect();
+    assert_eq!(text.trim(), "I'll read each.", "{raw}");
+    assert_eq!(reply["stop_reason"], "tool_use", "{raw}");
+}
+
+/// A request that cannot call a tool gets the text the model wrote, as it wrote it.
+#[test]
+fn text_shaped_like_a_call_stays_text_where_the_request_can_call_nothing() {
+    let block = "<function=f>\n<parameter=a>\n1\n</parameter>\n</function>\n";
+    let script = format!("{block}<|im_end|>");
+    let chat = |extra: &str, stream: bool| {
+        format!(
+            r#"{{"model":"mock-model","max_tokens":8000,"temperature":0,"stream":{stream},{extra}
+                "chat_template_kwargs":{{"enable_thinking":false}},"messages":[{{"role":"user","content":"go"}}]}}"#
+        )
+    };
+    let none = format!(r#"{XML_CALL_TOOLS},"tool_choice":"none","#);
+    for (case, extra) in [("no tools declared", ""), ("tool_choice none", none.as_str())] {
+        let stack = spawn_scripted_qwen_stack(&script);
+        let (status, _h, raw) = http(stack.addr, "POST", "/v1/chat/completions", &chat(extra, true));
+        assert_eq!(status, 200, "{case}: {raw}");
+        let (events, _) = stream_events(&raw);
+        let content: String = events.iter().filter_map(|e| e["choices"][0]["delta"]["content"].as_str()).collect();
+        assert_eq!(content, block, "{case}, streamed: {raw}");
+        assert!(streamed_calls(&raw).is_empty(), "{case}: {raw}");
+        assert_eq!(stream_finish(&events), "stop", "{case}: {raw}");
+
+        let stack = spawn_scripted_qwen_stack(&script);
+        let (status, _h, raw) = http(stack.addr, "POST", "/v1/chat/completions", &chat(extra, false));
+        assert_eq!(status, 200, "{case}: {raw}");
+        let reply: serde_json::Value = serde_json::from_str(&raw).expect("a JSON reply");
+        assert_eq!(reply["choices"][0]["message"]["content"], block, "{case}: {raw}");
+        assert!(reply["choices"][0]["message"]["tool_calls"].is_null(), "{case}: {raw}");
+        assert_eq!(reply["choices"][0]["finish_reason"], "stop", "{case}: {raw}");
+    }
+
+    let stack = spawn_scripted_qwen_stack(&script);
+    let body = r#"{"model":"mock-model","prompt":"go","max_tokens":8000,"temperature":0}"#;
+    let (status, _h, raw) = http(stack.addr, "POST", "/v1/completions", body);
+    assert_eq!(status, 200, "{raw}");
+    let reply: serde_json::Value = serde_json::from_str(&raw).expect("a JSON reply");
+    assert_eq!(reply["choices"][0]["text"], block, "{raw}");
+}
+
+/// `/v1/messages` turns tools off with `tool_choice: {"type": "none"}`.
+#[test]
+fn text_shaped_like_a_call_stays_text_where_messages_turns_tools_off() {
+    let block = "<function=f>\n<parameter=a>\n1\n</parameter>\n</function>\n";
+    // The route leaves the template's thinking on: the reply opens in its reasoning block.
+    let script = format!("Hm.\n</think>\n\n{block}<|im_end|>");
+    let body = |choice: &str, stream: bool| {
+        format!(
+            r#"{{"model":"mock-model","max_tokens":8000,"stream":{stream},"messages":[{{"role":"user","content":"go"}}],{choice}
+                "tools":[{{"name":"f","input_schema":{{"type":"object","properties":{{"a":{{"type":"integer"}}}}}}}}]}}"#
+        )
+    };
+    for (choice, called) in [(r#""tool_choice":{"type":"none"},"#, false), (r#""tool_choice":{"type":"auto"},"#, true), ("", true)] {
+        let stack = spawn_scripted_qwen_stack(&script);
+        let (status, _h, raw) = http(stack.addr, "POST", "/v1/messages", &body(choice, false));
+        assert_eq!(status, 200, "{choice}: {raw}");
+        let reply: serde_json::Value = serde_json::from_str(&raw).expect("a JSON reply");
+        let blocks = reply["content"].as_array().expect("content blocks");
+        let text: String = blocks.iter().filter(|b| b["type"] == "text").filter_map(|b| b["text"].as_str()).collect();
+        let uses = blocks.iter().filter(|b| b["type"] == "tool_use").count();
+        assert_eq!(uses, usize::from(called), "{choice}: {raw}");
+        assert_eq!(text.contains("<function=f>"), !called, "{choice}: {raw}");
+        assert_eq!(reply["stop_reason"], if called { "tool_use" } else { "end_turn" }, "{choice}: {raw}");
+        if !called {
+            assert_eq!(text.trim_start(), block, "{choice}: {raw}");
+        }
+
+        let stack = spawn_scripted_qwen_stack(&script);
+        let (status, _h, raw) = http(stack.addr, "POST", "/v1/messages", &body(choice, true));
+        assert_eq!(status, 200, "{choice}: {raw}");
+        assert_eq!(raw.contains(r#""type":"tool_use""#), called, "{choice}, streamed: {raw}");
+        let stop = if called { r#""stop_reason":"tool_use""# } else { r#""stop_reason":"end_turn""# };
+        assert!(raw.contains(stop), "{choice}, streamed: {raw}");
+    }
+}
+
+/// With a tool to call: an example in a code fence, a call that is cut off, and one that names
+/// no declared tool are all text.
+#[test]
+fn only_a_whole_call_to_a_declared_tool_outside_a_fence_is_a_call() {
+    let f = "<function=f>\n<parameter=a>\n1\n</parameter>\n</function>\n";
+    for (case, script) in [
+        ("an example in a fence", format!("Example:\n```xml\n{f}```\n")),
+        ("cut off after the name", "<function=f>\n".to_string()),
+        ("cut off after an argument", "<function=f>\n<parameter=a>\n123\n</parameter>\n".to_string()),
+        ("a tool that was not declared", f.replace("=f>", "=h>")),
+        // The parser asks for the template's line break after a key: without it the
+        // arguments it gives are not the ones written.
+        ("a value on its key's line", "<function=f>\n<parameter=a>1</parameter>\n</function>\n".to_string()),
+        ("a longer fence around a fenced example", format!("````md\n```xml\n{f}```\n````\n")),
+        ("a tilde fence", format!("~~~\n{f}~~~\n")),
+        // An argument left unclosed must not take the call after it for its value.
+        (
+            "an unclosed argument before another call",
+            "<function=f>\n<parameter=a>\n1\n</function>\n\n<function=g>\n<parameter=b>\n2\n</parameter>\n</function>\n".to_string(),
+        ),
+        ("a fence in a list item, then a fenced example", format!("Examples:\n\n- ```sh\n  echo hello\n  ```\n\nXML example:\n\n```\n{f}```\n")),
+    ] {
+        for stream in [true, false] {
+            let stack = spawn_scripted_qwen_stack(&format!("{script}<|im_end|>"));
+            let body = chat_body(XML_CALL_TOOLS).replace(r#""stream":true"#, &format!(r#""stream":{stream}"#));
+            let (status, _h, raw) = http(stack.addr, "POST", "/v1/chat/completions", &body);
+            assert_eq!(status, 200, "{case}: {raw}");
+            let (content, calls, finish) = if stream {
+                let (events, _) = stream_events(&raw);
+                let content: String = events.iter().filter_map(|e| e["choices"][0]["delta"]["content"].as_str()).collect();
+                (content, streamed_calls(&raw).len(), stream_finish(&events))
+            } else {
+                let reply: serde_json::Value = serde_json::from_str(&raw).expect("a JSON reply");
+                let c = &reply["choices"][0];
+                let calls = c["message"]["tool_calls"].as_array().map_or(0, |a| a.len());
+                (c["message"]["content"].as_str().unwrap_or("").to_string(), calls, c["finish_reason"].as_str().unwrap_or("").to_string())
+            };
+            assert_eq!(content, script, "{case}, stream {stream}: {raw}");
+            assert_eq!(calls, 0, "{case}, stream {stream}: {raw}");
+            assert_eq!(finish, "stop", "{case}, stream {stream}: {raw}");
+        }
+    }
+
+    // After a fence in a list item and a fenced example, the real call is the one returned.
+    let example = format!("Examples:\n\n- ```sh\n  echo hello\n  ```\n\nXML example:\n\n```\n{f}```\n\n");
+    let g = "<function=g>\n<parameter=b>\n2\n</parameter>\n</function>\n";
+    for stream in [true, false] {
+        let stack = spawn_scripted_qwen_stack(&format!("{example}{g}<|im_end|>"));
+        let body = chat_body(XML_CALL_TOOLS).replace(r#""stream":true"#, &format!(r#""stream":{stream}"#));
+        let (status, _h, raw) = http(stack.addr, "POST", "/v1/chat/completions", &body);
+        assert_eq!(status, 200, "{raw}");
+        let (content, calls) = if stream {
+            let (events, _) = stream_events(&raw);
+            let content: String = events.iter().filter_map(|e| e["choices"][0]["delta"]["content"].as_str()).collect();
+            (content, streamed_calls(&raw).into_iter().map(|(n, a)| (n, json_of(&a))).collect::<Vec<_>>())
+        } else {
+            let reply: serde_json::Value = serde_json::from_str(&raw).expect("a JSON reply");
+            let m = &reply["choices"][0]["message"];
+            let calls = m["tool_calls"].as_array().cloned().unwrap_or_default();
+            let calls = calls
+                .iter()
+                .map(|c| (c["function"]["name"].as_str().unwrap_or("").to_string(), json_of(c["function"]["arguments"].as_str().unwrap_or(""))))
+                .collect();
+            (m["content"].as_str().unwrap_or("").to_string(), calls)
+        };
+        assert_eq!(calls, vec![("g".to_string(), Some(serde_json::json!({"b": 2})))], "stream {stream}: {raw}");
+        assert_eq!(content.trim_end(), example.trim_end(), "stream {stream}: {raw}");
+    }
+
+    // A call after the fence closes is one.
+    let script = format!("Example:\n```xml\n{f}```\nNow:\n{f}<|im_end|>");
+    let stack = spawn_scripted_qwen_stack(&script);
+    let (status, _h, raw) = http(stack.addr, "POST", "/v1/chat/completions", &chat_body(XML_CALL_TOOLS));
+    assert_eq!(status, 200, "{raw}");
+    let got: Vec<_> = streamed_calls(&raw).into_iter().map(|(n, a)| (n, json_of(&a))).collect();
+    assert_eq!(got, vec![("f".to_string(), Some(serde_json::json!({"a": 1})))], "{raw}");
+    let (events, _) = stream_events(&raw);
+    let content: String = events.iter().filter_map(|e| e["choices"][0]["delta"]["content"].as_str()).collect();
+    // The line break the model wrote after the call is text after it.
+    assert_eq!(content, format!("Example:\n```xml\n{f}```\nNow:\n\n"), "{raw}");
+    assert_eq!(stream_finish(&events), "tool_calls", "{raw}");
+}
+
+/// A call with no marker ends at its body's end, not where a value quotes that.
+#[test]
+fn a_value_that_quotes_the_end_of_a_call_does_not_end_one_without_markers() {
+    let tools = r#""tools":[{"type":"function","function":{"name":"f","parameters":{"type":"object","properties":{"a":{"type":"string"}}}}}]"#;
+    let script = "<function=f>\n<parameter=a>\nsee\n</function>\nhere\n</parameter>\n</function>\n<|im_end|>";
+    let stack = spawn_scripted_qwen_stack(script);
+    let (status, _h, raw) = http(stack.addr, "POST", "/v1/chat/completions", &chat_body(tools));
+    assert_eq!(status, 200, "{raw}");
+    let got: Vec<_> = streamed_calls(&raw).into_iter().map(|(n, a)| (n, json_of(&a))).collect();
+    assert_eq!(got, vec![("f".to_string(), Some(serde_json::json!({"a": "see\n</function>\nhere"})))], "{raw}");
+}
+
+/// Only a line that begins with the call's opening text opens one.
+#[test]
+fn the_opening_text_of_a_call_inside_a_line_stays_text() {
+    for text in [
+        "Write <function=f> to call it.",
+        "A call looks like `<function=f>`.\nThat is all.",
+        "<functions are not calls>\n<fun>\n< function=f>",
+        "Ends on a line break\n<funct",
+    ] {
+        let stack = spawn_scripted_qwen_stack(&format!("{text}<|im_end|>"));
+        let (status, _h, raw) = http(stack.addr, "POST", "/v1/chat/completions", &chat_body(XML_CALL_TOOLS));
+        assert_eq!(status, 200, "{raw}");
+        let (events, _) = stream_events(&raw);
+        let content: String = events.iter().filter_map(|e| e["choices"][0]["delta"]["content"].as_str()).collect();
+        assert_eq!(content, text, "{raw}");
+        assert!(streamed_calls(&raw).is_empty(), "{raw}");
+        assert_eq!(stream_finish(&events), "stop", "{raw}");
+    }
+}
+
 #[test]
 fn an_xml_call_is_finished_before_the_text_after_it() {
     let script: String = (0..REPEATS)

@@ -28,6 +28,8 @@ struct MessagesRequest {
     #[serde(default)]
     tools: Vec<AnthropicTool>,
     #[serde(default)]
+    tool_choice: Option<serde_json::Value>,
+    #[serde(default)]
     stream: bool,
     temperature: Option<f32>,
     top_p: Option<f32>,
@@ -230,6 +232,9 @@ fn normalize(req: &MessagesRequest) -> Result<blocks::BlockPrompt, DaemonError> 
     Ok(BlockPrompt {
         system: req.system.as_ref().map(system_text), messages,
         tools: req.tools.iter().map(|t| serde_json::json!({"type":"function","function":{"name":t.name,"description":t.description.clone().unwrap_or_default(),"parameters":t.input_schema}}).to_string()).collect(),
+        // `{"type": "none"}`: the tools stay in the prompt, and nothing the model writes
+        // without a call's markers is read as a call.
+        tool_choice_none: req.tool_choice.as_ref().and_then(|c| c.get("type")).and_then(|t| t.as_str()) == Some("none"),
         temperature: req.temperature, top_p: req.top_p, top_k: req.top_k,
     })
 }

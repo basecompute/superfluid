@@ -92,11 +92,21 @@ impl TemplateCodec {
     pub fn from_tokenizer(
         tok: std::sync::Arc<dyn superfluid_engine::Tokenizer>,
     ) -> Result<TemplateCodec, Status> {
+        Self::build(tok).map_err(|refused| {
+            if let Refused::Unusable { digest, why } = refused {
+                warn_unusable_once(digest, &why);
+            }
+            Status::Unsupported
+        })
+    }
+
+    /// [`Self::from_tokenizer`], saying why a template the model does carry is not used.
+    fn build(tok: std::sync::Arc<dyn superfluid_engine::Tokenizer>) -> Result<TemplateCodec, Refused> {
         let inner = BundleCodec::from_tokenizer(tok);
         let tok = inner.tokenizer();
         let source = tok.chat_template_jinja();
         if source.trim().is_empty() {
-            return Err(Status::Unsupported);
+            return Err(Refused::NoTemplate);
         }
         let tool_source = tok.chat_template_named("tool_use").filter(|t| !t.trim().is_empty());
         let specials = tok.special_tokens();
@@ -168,11 +178,13 @@ impl TemplateCodec {
         });
         env.add_function("strftime_now", move |_fmt: String| pinned_date.clone());
         env.add_filter("tojson", hf_tojson);
+        env.add_test("iterable", jinja2_iterable);
+        let unusable = |why: String| Refused::Unusable { digest: template_digest, why };
         env.add_template_owned("chat", neutralize_generation_tags(&source).into_owned())
-            .map_err(|_| Status::Unsupported)?;
+            .map_err(|e| unusable(format!("it does not parse: {e}")))?;
         if let Some(t) = tool_source {
             env.add_template_owned("chat_tools", neutralize_generation_tags(&t).into_owned())
-                .map_err(|_| Status::Unsupported)?;
+                .map_err(|e| unusable(format!("its tool_use template does not parse: {e}")))?;
         }
 
         let frame = markers
@@ -207,7 +219,8 @@ impl TemplateCodec {
         };
         match codec.try_render(&[("user", "probe")], &[], true) {
             Ok(t) if !t.trim().is_empty() => {}
-            _ => return Err(Status::Unsupported),
+            Ok(_) => return Err(unusable("it renders one user message as nothing".into())),
+            Err(e) => return Err(unusable(format!("it does not render one user message: {e}"))),
         }
         codec.thinking_switch = codec.probe_thinking_switch();
         if codec.supports_reasoning_effort() {
@@ -240,6 +253,16 @@ impl TemplateCodec {
 
     pub fn verified(&self) -> bool {
         self.verified
+    }
+
+    /// On a delimited wire inside a marker pair (`<function=` after `<tool_call>`), the texts by
+    /// which a call written without the opening marker is known.
+    pub(crate) fn unopened_call_texts(&self) -> Option<(crate::codec::UnopenedCallTexts, crate::codec::Delims)> {
+        let ToolWire::Delimited(d) = &self.tool_wire else {
+            return None;
+        };
+        let framed = self.markers.iter().any(|(_, _, ch)| *ch == channel::TOOL_CALL);
+        d.unopened().filter(|_| framed)
     }
 
     pub fn tool_wire_kind(&self) -> &'static str {
@@ -681,6 +704,10 @@ impl TextCodec for TemplateCodec {
     }
 
     fn channelizer(&self) -> Box<dyn Channelizer> {
+        self.channelizer_for(&[])
+    }
+
+    fn channelizer_for(&self, callable: &[String]) -> Box<dyn Channelizer> {
         if let Some(ids) = self.harmony {
             return Box::new(crate::harmony::HarmonyChannelizer::new(self.inner.tokenizer(), ids));
         }
@@ -690,7 +717,11 @@ impl TextCodec for TemplateCodec {
         if let Some(ids) = self.atem {
             return Box::new(crate::atem::AtemChannelizer::new(self.inner.tokenizer(), ids));
         }
-        Box::new(Segmenter::new(self.markers.clone()).with_names(self.channel_names.clone()))
+        let seg = Segmenter::new(self.markers.clone()).with_names(self.channel_names.clone());
+        match self.unopened_call_texts().filter(|_| !callable.is_empty()) {
+            Some(texts) => Box::new(crate::codec::UnopenedCalls::new(seg, self.inner.tokenizer(), texts, callable)),
+            None => Box::new(seg),
+        }
     }
 
     fn parse_tool_call_with(
@@ -1270,6 +1301,38 @@ fn generation_tag(s: &str) -> Option<(usize, &str, &str, bool)> {
     s[i..].starts_with("%}").then(|| (i + 2, open, &s[close_at..i], end))
 }
 
+/// Why [`TemplateCodec::build`] gives no codec.
+#[derive(Debug)]
+enum Refused {
+    /// The model carries no chat template: nothing is lost, and nothing is said.
+    NoTemplate,
+    /// It carries one that cannot be used. `digest` is the template's, to say so once.
+    Unusable { digest: u64, why: String },
+}
+
+/// A template that is dropped is said once: a load builds the codec more than once (the ChatML
+/// codec and the auto dialect each ask), and the model is then prompted by a built-in dialect that
+/// may not be the one it was trained on.
+fn warn_unusable_once(digest: u64, why: &str) {
+    static SAID: std::sync::Mutex<Vec<u64>> = std::sync::Mutex::new(Vec::new());
+    let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
+    if said.contains(&digest) {
+        return;
+    }
+    said.push(digest);
+    tracing::warn!(
+        "this model's chat template is not used: {why}. Its turns are framed by a built-in dialect \
+         instead, which may ask for tool calls in a form the model was not trained to write"
+    );
+}
+
+/// `is iterable` as Jinja2 has it: none is not. minijinja iterates none as an empty sequence and
+/// says it is (mitsuhiko/minijinja#1113), so a template that guards `tools | length` with
+/// `tools is iterable` (Qwen3-Coder's) failed to render without tools, and was not used at all.
+fn jinja2_iterable(v: &Value) -> bool {
+    !v.is_none() && v.try_iter().is_ok()
+}
+
 /// The `tojson` filter as transformers registers it, `json.dumps(x, ensure_ascii=False, indent=…,
 /// separators=…, sort_keys=…)`. Without `sort_keys` / `separators` the output is byte for byte what
 /// it was (the marker walker is calibrated on it).
@@ -1478,6 +1541,71 @@ impl serde_json::ser::Formatter for PyJsonFormatter {
 
     fn begin_object_value<W: ?Sized + std::io::Write>(&mut self, w: &mut W) -> std::io::Result<()> {
         w.write_all(b": ")
+    }
+}
+
+#[cfg(test)]
+mod refused_tests {
+    use super::*;
+
+    struct Tok(&'static str);
+    impl superfluid_engine::Tokenizer for Tok {
+        fn encode(&self, text: &str) -> Vec<u32> {
+            text.bytes().map(u32::from).collect()
+        }
+        fn token_bytes(&self, token: u32) -> Vec<u8> {
+            u8::try_from(token).map(|b| vec![b]).unwrap_or_default()
+        }
+        fn vocab_size(&self) -> u32 {
+            257
+        }
+        fn special_tokens(&self) -> Vec<(String, u32)> {
+            vec![("<eos>".into(), 256)]
+        }
+        fn bos_token(&self) -> Option<u32> {
+            None
+        }
+        fn eos_token(&self) -> u32 {
+            256
+        }
+        fn chat_template_jinja(&self) -> String {
+            self.0.into()
+        }
+    }
+
+    #[test]
+    fn a_template_that_is_dropped_says_why() {
+        let why = |source| match TemplateCodec::build(std::sync::Arc::new(Tok(source))) {
+            Err(Refused::Unusable { why, .. }) => why,
+            other => panic!("{source}: {:?}", other.map(|_| "a codec")),
+        };
+        assert!(why("{{ undefined_function() }}").starts_with("it does not render one user message: "));
+        assert!(why("{% for m in messages %}").starts_with("it does not parse: "));
+        // One line: the warning carries it inside a sentence.
+        assert!(!why("{{ undefined_function() }}").contains('\n') && !why("{% for m in messages %}").contains('\n'));
+        assert_eq!(why("{# nothing #}"), "it renders one user message as nothing");
+        assert!(matches!(TemplateCodec::build(std::sync::Arc::new(Tok(""))), Err(Refused::NoTemplate)));
+    }
+}
+
+#[cfg(test)]
+mod iterable_tests {
+    use super::*;
+
+    #[test]
+    fn iterable_answers_as_jinja2_does() {
+        let mut env = Environment::new();
+        env.add_test("iterable", jinja2_iterable);
+        let is = |expr: &str| {
+            let expr = env.compile_expression(expr).unwrap();
+            expr.eval(context! { none_value => Value::from(()) }).unwrap().is_true()
+        };
+        for no in ["none", "none_value", "42", "true"] {
+            assert!(!is(&format!("({no}) is iterable")), "{no}");
+        }
+        for yes in ["[]", "[1]", "{}", "{'a': 1}", "''", "'text'", "missing"] {
+            assert!(is(&format!("({yes}) is iterable")), "{yes}");
+        }
     }
 }
 

@@ -235,6 +235,19 @@ pub struct GenExtras {
     pub ignore_eos: bool,
     pub seed_drawn: bool,
     pub tool_schemas: Option<std::sync::Arc<crate::codec::ToolSchemas>>,
+    /// The request declares tools and turns them off (`tool_choice: "none"`).
+    pub tool_choice_none: bool,
+}
+
+impl GenExtras {
+    /// The tools this generation may call, by name: none where it declares none or turns
+    /// them off.
+    pub fn callable_tools(&self) -> Vec<String> {
+        match &self.tool_schemas {
+            Some(schemas) if !self.tool_choice_none => schemas.names(),
+            _ => Vec::new(),
+        }
+    }
 }
 
 pub struct LaneCarry {
@@ -298,10 +311,15 @@ pub struct OutputSink<'a> {
 
 impl LaneOutput {
     /// Output that starts on `open_channel` (0: the codec's first), after `produced_before`
-    /// tokens an earlier run of the job streamed.
-    pub fn new(codec: &Arc<dyn TextCodec + Send + Sync>, open_channel: u32, produced_before: u32) -> LaneOutput {
+    /// tokens an earlier run of the job streamed, of a request that may call `callable`.
+    pub fn new(
+        codec: &Arc<dyn TextCodec + Send + Sync>,
+        open_channel: u32,
+        produced_before: u32,
+        callable: &[String],
+    ) -> LaneOutput {
         let mk = || {
-            let mut seg = codec.channelizer();
+            let mut seg = codec.channelizer_for(callable);
             if open_channel != 0 {
                 seg.prime(open_channel);
             }
@@ -3120,7 +3138,7 @@ impl Scheduler {
                 c.out.disp_tokens = c.produced_before;
                 (c.out, c.produced_before, c.warm_prefix_first)
             }
-            None => (LaneOutput::new(&self.codec, job.extras.open_channel, 0), 0, None),
+            None => (LaneOutput::new(&self.codec, job.extras.open_channel, 0, &job.extras.callable_tools()), 0, None),
         };
         let all_tokens = job.stream.clone();
         self.lanes.push(Lane {
