@@ -1924,6 +1924,51 @@ fn a_call_written_without_its_opening_marker_is_a_call() {
     }
 }
 
+/// The other routes read the same channels: calls with no marker at all are calls there too.
+#[test]
+fn calls_written_without_markers_are_calls_on_the_responses_and_messages_routes() {
+    let call = |k: usize| format!("<function=f>\n<parameter=a>\n{k}\n</parameter>\n</function>\n");
+    let script = format!("I'll read each.\n\n{}\n{}\n{}<|im_end|>", call(0), call(1), call(2));
+
+    let stack = spawn_scripted_qwen_stack(&script);
+    let body = r#"{"model":"mock-model","input":"go","stream":true,"reasoning":{"effort":"none"},"max_output_tokens":8000,
+        "tools":[{"type":"function","name":"f","parameters":{"type":"object","properties":{"a":{"type":"integer"}}}}]}"#;
+    let (status, _h, raw) = http(stack.addr, "POST", "/v1/responses", body);
+    assert_eq!(status, 200, "{raw}");
+    let data = responses_data(&raw);
+    let done: Vec<_> = data.iter().filter(|d| d["type"] == "response.function_call_arguments.done").collect();
+    assert_eq!(done.len(), 3, "{raw}");
+    let terminal = data.iter().find(|d| d["type"] == "response.completed").expect("completed");
+    let output = terminal["response"]["output"].as_array().unwrap();
+    let stored: Vec<_> = output.iter().filter(|i| i["type"] == "function_call").collect();
+    assert_eq!(stored.len(), 3, "{raw}");
+    for k in 0..3 {
+        assert_eq!(done[k]["arguments"], format!("{{\"a\":{k}}}"), "call {k}: {raw}");
+        assert_eq!(stored[k]["name"], "f", "stored call {k}: {raw}");
+        assert_eq!(stored[k]["arguments"], format!("{{\"a\":{k}}}"), "stored call {k}: {raw}");
+    }
+    assert!(!terminal["response"].to_string().contains("<function="), "a call left as text: {raw}");
+
+    // This route leaves the template's thinking on: the reply opens in its reasoning block, and
+    // the calls come after it closes.
+    let stack = spawn_scripted_qwen_stack(&format!("Three files.\n</think>\n\n{script}"));
+    let body = r#"{"model":"mock-model","max_tokens":8000,"messages":[{"role":"user","content":"go"}],
+        "tools":[{"name":"f","input_schema":{"type":"object","properties":{"a":{"type":"integer"}}}}]}"#;
+    let (status, _h, raw) = http(stack.addr, "POST", "/v1/messages", body);
+    assert_eq!(status, 200, "{raw}");
+    let reply: serde_json::Value = serde_json::from_str(&raw).expect("a JSON reply");
+    let blocks = reply["content"].as_array().expect("content blocks");
+    let uses: Vec<_> = blocks.iter().filter(|b| b["type"] == "tool_use").collect();
+    assert_eq!(uses.len(), 3, "{raw}");
+    for (k, u) in uses.iter().enumerate() {
+        assert_eq!(u["name"], "f", "{raw}");
+        assert_eq!(u["input"], serde_json::json!({"a": k}), "{raw}");
+    }
+    let text: String = blocks.iter().filter(|b| b["type"] == "text").filter_map(|b| b["text"].as_str()).collect();
+    assert_eq!(text.trim(), "I'll read each.", "{raw}");
+    assert_eq!(reply["stop_reason"], "tool_use", "{raw}");
+}
+
 /// A call with no marker ends at its body's end, not where a value quotes that.
 #[test]
 fn a_value_that_quotes_the_end_of_a_call_does_not_end_one_without_markers() {

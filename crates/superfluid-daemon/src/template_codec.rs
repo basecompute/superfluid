@@ -181,10 +181,10 @@ impl TemplateCodec {
         env.add_test("iterable", jinja2_iterable);
         let unusable = |why: String| Refused::Unusable { digest: template_digest, why };
         env.add_template_owned("chat", neutralize_generation_tags(&source).into_owned())
-            .map_err(|e| unusable(format!("it does not parse: {e:#}")))?;
+            .map_err(|e| unusable(format!("it does not parse: {e}")))?;
         if let Some(t) = tool_source {
             env.add_template_owned("chat_tools", neutralize_generation_tags(&t).into_owned())
-                .map_err(|e| unusable(format!("its tool_use template does not parse: {e:#}")))?;
+                .map_err(|e| unusable(format!("its tool_use template does not parse: {e}")))?;
         }
 
         let frame = markers
@@ -220,7 +220,7 @@ impl TemplateCodec {
         match codec.try_render(&[("user", "probe")], &[], true) {
             Ok(t) if !t.trim().is_empty() => {}
             Ok(_) => return Err(unusable("it renders one user message as nothing".into())),
-            Err(e) => return Err(unusable(format!("it does not render one user message: {e:#}"))),
+            Err(e) => return Err(unusable(format!("it does not render one user message: {e}"))),
         }
         codec.thinking_switch = codec.probe_thinking_switch();
         if codec.supports_reasoning_effort() {
@@ -1577,6 +1577,8 @@ mod refused_tests {
         };
         assert!(why("{{ undefined_function() }}").starts_with("it does not render one user message: "));
         assert!(why("{% for m in messages %}").starts_with("it does not parse: "));
+        // One line: the warning carries it inside a sentence.
+        assert!(!why("{{ undefined_function() }}").contains('\n') && !why("{% for m in messages %}").contains('\n'));
         assert_eq!(why("{# nothing #}"), "it renders one user message as nothing");
         assert!(matches!(TemplateCodec::build(std::sync::Arc::new(Tok(""))), Err(Refused::NoTemplate)));
     }
