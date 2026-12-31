@@ -168,6 +168,7 @@ impl TemplateCodec {
         });
         env.add_function("strftime_now", move |_fmt: String| pinned_date.clone());
         env.add_filter("tojson", hf_tojson);
+        env.add_test("iterable", jinja2_iterable);
         env.add_template_owned("chat", neutralize_generation_tags(&source).into_owned())
             .map_err(|_| Status::Unsupported)?;
         if let Some(t) = tool_source {
@@ -1270,6 +1271,13 @@ fn generation_tag(s: &str) -> Option<(usize, &str, &str, bool)> {
     s[i..].starts_with("%}").then(|| (i + 2, open, &s[close_at..i], end))
 }
 
+/// `is iterable` as Jinja2 has it: none is not. minijinja iterates none as an empty sequence and
+/// says it is (mitsuhiko/minijinja#1113), so a template that guards `tools | length` with
+/// `tools is iterable` (Qwen3-Coder's) failed to render without tools, and was not used at all.
+fn jinja2_iterable(v: &Value) -> bool {
+    !v.is_none() && v.try_iter().is_ok()
+}
+
 /// The `tojson` filter as transformers registers it, `json.dumps(x, ensure_ascii=False, indent=…,
 /// separators=…, sort_keys=…)`. Without `sort_keys` / `separators` the output is byte for byte what
 /// it was (the marker walker is calibrated on it).
@@ -1478,6 +1486,27 @@ impl serde_json::ser::Formatter for PyJsonFormatter {
 
     fn begin_object_value<W: ?Sized + std::io::Write>(&mut self, w: &mut W) -> std::io::Result<()> {
         w.write_all(b": ")
+    }
+}
+
+#[cfg(test)]
+mod iterable_tests {
+    use super::*;
+
+    #[test]
+    fn iterable_answers_as_jinja2_does() {
+        let mut env = Environment::new();
+        env.add_test("iterable", jinja2_iterable);
+        let is = |expr: &str| {
+            let expr = env.compile_expression(expr).unwrap();
+            expr.eval(context! { none_value => Value::from(()) }).unwrap().is_true()
+        };
+        for no in ["none", "none_value", "42", "true"] {
+            assert!(!is(&format!("({no}) is iterable")), "{no}");
+        }
+        for yes in ["[]", "[1]", "{}", "{'a': 1}", "''", "'text'", "missing"] {
+            assert!(is(&format!("({yes}) is iterable")), "{yes}");
+        }
     }
 }
 

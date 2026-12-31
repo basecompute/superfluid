@@ -653,6 +653,20 @@ fn the_first_turn_is_the_templates_with_and_without_a_system_message() {
     }
 }
 
+const QWEN3_CODER: &str = include_str!("../../../tests/fixtures/chat_templates/qwen3_coder.jinja");
+
+/// Its template asks `tools is iterable and tools | length > 0`, with `tools` none when a request
+/// has none.
+#[test]
+fn qwen3_coder_is_asked_for_the_calls_its_template_writes() {
+    let (codec, name) = auto_codec_from_tokenizer(over_template(QWEN3_CODER));
+    assert_eq!(name, "chatml");
+    let first = codec.render_system_full(Some("Be brief."), &[PROBE_TOOL.to_string()], &serde_json::Map::new());
+    let first = codec.decode(&first.expect("a first turn"));
+    assert!(first.contains("<function=example_function_name>"), "{first}");
+    assert!(!first.contains("return a json object"), "the built-in prompt, for a model without a template: {first}");
+}
+
 #[test]
 fn a_default_persona_is_not_added_where_there_is_no_system_message() {
     let source = format!(
